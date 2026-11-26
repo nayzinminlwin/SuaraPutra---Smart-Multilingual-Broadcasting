@@ -116,5 +116,5 @@ git diff --check
 
 ## 9. Commit and Documentation
 
-**Commit:** To be recorded after the phase commit.
+**Commit:** `a7fe3b1` (`refactor(remediation-R3): decompose queue and ingestion`)
 **Related documentation:** [Remediation plan](../../audits/remediation-plan.md)
