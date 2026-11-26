@@ -6,7 +6,12 @@ import { DatabaseClient } from '../../src/database/client.js';
 import { MigrationRunner } from '../../src/database/migrator.js';
 import { AnnouncementRepository } from '../../src/database/repositories/announcement.repo.js';
 import { DeliveryJobRepository } from '../../src/database/repositories/delivery-job.repo.js';
+import { DeliveryAttemptRepository } from '../../src/database/repositories/delivery-attempt.repo.js';
+import { EventLogRepository } from '../../src/database/repositories/event-log.repo.js';
 import { DeliveryQueue } from '../../src/delivery/queue.js';
+import { DeliveryAttemptTracker } from '../../src/delivery/attempt-tracker.js';
+import { DeliveryEventLogger } from '../../src/delivery/event-logger.js';
+import { AnnouncementReconciler } from '../../src/delivery/reconciler.js';
 import { SourceMessageRepository } from '../../src/database/repositories/source-message.repo.js';
 import { TranslationRepository } from '../../src/database/repositories/translation.repo.js';
 import { AiProcessor } from '../../src/ai/ai-processor.js';
@@ -50,7 +55,23 @@ describe('Phase 3 ingestion pipeline', () => {
     const sources = new SourceMessageRepository(client);
     const announcements = new AnnouncementRepository(client);
     const jobs = new DeliveryJobRepository(client);
-    const queue = new DeliveryQueue(client, announcements, new TranslationRepository(client), jobs, destinationGroups);
+    const eventLogger = new DeliveryEventLogger(new EventLogRepository(client));
+    const reconciler = new AnnouncementReconciler(jobs, announcements, eventLogger);
+    const attemptTracker = new DeliveryAttemptTracker(
+      client,
+      new DeliveryAttemptRepository(client),
+      jobs,
+      eventLogger,
+      reconciler
+    );
+    const queue = new DeliveryQueue(
+      client,
+      announcements,
+      new TranslationRepository(client),
+      jobs,
+      destinationGroups,
+      { eventLogger, attemptTracker }
+    );
     return {
       directory,
       client,

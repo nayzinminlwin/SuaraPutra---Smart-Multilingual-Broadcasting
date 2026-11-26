@@ -7,14 +7,20 @@ import { GeminiModelProvider, MockModelProvider, type IModelProvider } from './a
 import { DatabaseClient } from './database/client.js';
 import { MigrationRunner } from './database/migrator.js';
 import { AnnouncementRepository } from './database/repositories/announcement.repo.js';
+import { DeliveryAttemptRepository } from './database/repositories/delivery-attempt.repo.js';
 import { DeliveryJobRepository } from './database/repositories/delivery-job.repo.js';
 import { EventLogRepository } from './database/repositories/event-log.repo.js';
 import { SourceMessageRepository } from './database/repositories/source-message.repo.js';
 import { TranslationRepository } from './database/repositories/translation.repo.js';
 import { DeliveryDispatcher } from './delivery/dispatcher.js';
+import { DeliveryAttemptTracker } from './delivery/attempt-tracker.js';
+import { DeliveryEventLogger } from './delivery/event-logger.js';
 import { DeliveryQueue } from './delivery/queue.js';
+import { AnnouncementReconciler } from './delivery/reconciler.js';
 import { DeliveryRecoveryScheduler } from './delivery/recovery-scheduler.js';
 import { MessageIngestor, messageIngestorOptionsFromConfig } from './ingestion/message-ingestor.js';
+import { AnnouncementPipeline } from './ingestion/announcement-pipeline.js';
+import { IngestionGatekeeper } from './ingestion/gatekeeper.js';
 import { HealthMonitor } from './observability/health.js';
 import { createLogger, logSafeConfig } from './observability/logger.js';
 import { BaileysWhatsAppAdapter } from './whatsapp/baileys-client.js';
@@ -32,6 +38,11 @@ export interface ApplicationDependencies {
   events?: EventLogRepository;
   aiProcessor?: AiProcessor;
   deliveryQueue?: DeliveryQueue;
+  deliveryEventLogger?: DeliveryEventLogger;
+  deliveryAttemptTracker?: DeliveryAttemptTracker;
+  announcementReconciler?: AnnouncementReconciler;
+  ingestionGatekeeper?: IngestionGatekeeper;
+  announcementPipeline?: AnnouncementPipeline;
   adapter?: IWhatsAppAdapter;
 }
 
@@ -197,14 +208,27 @@ export class SuaraPutraApplication {
       const jobs = dependencies.jobs ?? new DeliveryJobRepository(database);
       const events = dependencies.events ?? new EventLogRepository(database);
       const destinations = getGroupRouting(this.config);
+      const deliveryEventLogger = dependencies.deliveryEventLogger ?? new DeliveryEventLogger(events);
+      const announcementReconciler = dependencies.announcementReconciler ?? new AnnouncementReconciler(
+        jobs,
+        announcements,
+        deliveryEventLogger,
+        (announcementId) => this.tracers.delete(announcementId)
+      );
+      const deliveryAttemptTracker = dependencies.deliveryAttemptTracker ?? new DeliveryAttemptTracker(
+        database,
+        new DeliveryAttemptRepository(database),
+        jobs,
+        deliveryEventLogger,
+        announcementReconciler
+      );
       const queue = dependencies.deliveryQueue ?? new DeliveryQueue(
         database,
         announcements,
         translations,
         jobs,
         destinations,
-        events,
-        (announcementId) => this.tracers.delete(announcementId)
+        { eventLogger: deliveryEventLogger, attemptTracker: deliveryAttemptTracker }
       );
       const adapter = dependencies.adapter ?? this.options.adapter ?? (
         this.config.WHATSAPP_ADAPTER_MODE === 'baileys'
@@ -218,7 +242,7 @@ export class SuaraPutraApplication {
         announcements,
         eventLogs: events
       });
-      const ingestor = new MessageIngestor(messageIngestorOptionsFromConfig(this.config, {
+      const ingestorOptions = messageIngestorOptionsFromConfig(this.config, {
         botJidProvider: () => {
           const identities = adapter.getBotIdentities();
           return identities.length > 0 ? identities : adapter.getBotJid();
@@ -227,19 +251,29 @@ export class SuaraPutraApplication {
         announcements,
         deliveryJobs: jobs,
         database,
+        translations,
         aiProcessor: processor,
         deliveryQueue: queue,
         onTracer: (announcementId, tracer) => this.storeTracer(announcementId, tracer)
-      }));
+      });
+      const gatekeeper = dependencies.ingestionGatekeeper ?? new IngestionGatekeeper(ingestorOptions);
+      const announcementPipeline = dependencies.announcementPipeline ?? new AnnouncementPipeline(ingestorOptions);
+      const ingestor = new MessageIngestor({
+        ...ingestorOptions,
+        gatekeeper,
+        announcementPipeline
+      });
       const dispatcher = new DeliveryDispatcher({
         adapter,
         queue,
+        attemptTracker: deliveryAttemptTracker,
+        eventLogger: deliveryEventLogger,
         pacingMs: this.config.DELIVERY_PACING_MS,
         killSwitch: this.config.BROADCAST_KILL_SWITCH,
         retryPolicy: undefined,
         tracerForJob: (job) => this.getPipelineTracer(job.announcementId)
       });
-      const recovery = new DeliveryRecoveryScheduler(queue, {
+      const recovery = new DeliveryRecoveryScheduler(queue, deliveryEventLogger, {
         intervalMs: this.config.DELIVERY_POLL_INTERVAL_MS * 60
       });
       const health = new HealthMonitor(database, adapter, jobs, sources, this.config);

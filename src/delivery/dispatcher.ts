@@ -7,12 +7,16 @@ import { DeliveryValidationError } from '../shared/errors.js';
 import { WhatsAppAmbiguousTimeoutError, WhatsAppPermanentError, WhatsAppTransientError } from '../whatsapp/errors.js';
 import { RetryPolicy } from './retry-policy.js';
 import { DeliveryQueue } from './queue.js';
+import type { DeliveryAttemptTracker } from './attempt-tracker.js';
+import type { DeliveryEventLogger } from './event-logger.js';
 
 type MediaCacheEntry = { path: string; buffer: Buffer };
 
 export interface DispatcherOptions {
   adapter: IWhatsAppAdapter;
   queue: DeliveryQueue;
+  attemptTracker: DeliveryAttemptTracker;
+  eventLogger: DeliveryEventLogger;
   pacingMs?: number;
   killSwitch?: boolean;
   retryPolicy?: RetryPolicy;
@@ -78,7 +82,7 @@ export class DeliveryDispatcher {
     let sendAcknowledged = false;
     let outgoingMessageId: string | null = null;
     try {
-      attempt = this.options.queue.startAttempt(job.id, job.attempts);
+      attempt = this.options.attemptTracker.startAttempt(job.id, job.attempts);
       tracer?.startCheckpoint('CP08_MSG_RECONSTRUCT');
       const reconstructed = await this.reconstruct(job);
       const payload = reconstructed.payload;
@@ -93,14 +97,14 @@ export class DeliveryDispatcher {
       outgoingMessageId = result.outgoingMessageId;
       const durationUs = Number((process.hrtime.bigint() - dispatchStarted) / 1000n);
       tracer?.endCheckpoint(dispatchCheckpoint, { durationUs });
-      this.options.queue.markAttemptSent(attempt.id, job.id, result.outgoingMessageId);
+      this.options.attemptTracker.markAttemptSent(attempt.id, job.id, result.outgoingMessageId);
       if (job.languageOrder === 4) {
         this.mediaCache.delete(job.announcementId);
         acknowledgedAtIso = result.acknowledgedAtIso;
       }
     } catch (error) {
       if (sendAcknowledged && attempt) {
-        this.options.queue.recordPostSendPersistenceFailure(
+        this.options.eventLogger.logPostSendPersistenceFailure(
           job.id,
           attempt.id,
           outgoingMessageId ?? 'unknown',
@@ -114,7 +118,7 @@ export class DeliveryDispatcher {
       tracer?.recordCheckpointFailure(dispatchCheckpoint, errorCode, { jobId: job.id });
       if (tracer) console.error(`[TRACE:${tracer.traceId}] dispatch failed`, { jobId: job.id });
       const decision = this.retryPolicy.decide(job, error);
-      this.options.queue.recordRetryDecision(job, decision, attempt?.id);
+      this.options.eventLogger.logRetryDecision(job, decision, attempt?.id);
       if (decision.status === 'retry_wait') {
         tracer?.logRetryOrWarning(
           'CP09_DISPATCH',
@@ -133,7 +137,7 @@ export class DeliveryDispatcher {
           decision.nextAttemptAt
         );
       } else if (decision.status === 'uncertain') {
-        this.options.queue.markAttemptUncertainAndJobUncertain(
+        this.options.attemptTracker.markAttemptUncertainAndJobUncertain(
           attempt.id, job.id, decision.code, decision.message
         );
       } else {
@@ -142,7 +146,7 @@ export class DeliveryDispatcher {
           : error instanceof WhatsAppPermanentError
             ? 'permanent'
             : 'invalid';
-        this.options.queue.markAttemptFailedAndJobFailure(
+        this.options.attemptTracker.markAttemptFailedAndJobFailure(
           attempt.id,
           job.id,
           decision.status,

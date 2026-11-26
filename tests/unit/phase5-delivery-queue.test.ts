@@ -5,11 +5,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DatabaseClient } from '../../src/database/client.js';
 import { MigrationRunner } from '../../src/database/migrator.js';
 import { AnnouncementRepository } from '../../src/database/repositories/announcement.repo.js';
+import { DeliveryAttemptRepository } from '../../src/database/repositories/delivery-attempt.repo.js';
 import { DeliveryJobRepository } from '../../src/database/repositories/delivery-job.repo.js';
 import { EventLogRepository } from '../../src/database/repositories/event-log.repo.js';
 import { SourceMessageRepository } from '../../src/database/repositories/source-message.repo.js';
 import { TranslationRepository } from '../../src/database/repositories/translation.repo.js';
-import { DeliveryDispatcher } from '../../src/delivery/dispatcher.js';
+import { DeliveryDispatcher, type DispatcherOptions } from '../../src/delivery/dispatcher.js';
+import { DeliveryAttemptTracker } from '../../src/delivery/attempt-tracker.js';
+import { DeliveryEventLogger } from '../../src/delivery/event-logger.js';
+import { AnnouncementReconciler } from '../../src/delivery/reconciler.js';
 import { DeliveryQueue } from '../../src/delivery/queue.js';
 import { MessageRouter } from '../../src/routing/message-router.js';
 import { MockWhatsAppAdapter } from '../../src/whatsapp/mock-adapter.js';
@@ -45,21 +49,36 @@ describe('Phase 5 delivery queue and dispatcher', () => {
     const client = new DatabaseClient(join(directory, 'test.sqlite'));
     new MigrationRunner(client).migrate();
     resources.push({ client, directory });
+    const announcements = new AnnouncementRepository(client);
+    const jobs = new DeliveryJobRepository(client);
+    const eventLogger = new DeliveryEventLogger(new EventLogRepository(client));
+    const reconciler = new AnnouncementReconciler(
+      jobs,
+      announcements,
+      eventLogger,
+      options.onAnnouncementTerminal
+    );
+    const attemptTracker = new DeliveryAttemptTracker(
+      client,
+      new DeliveryAttemptRepository(client),
+      jobs,
+      eventLogger,
+      reconciler
+    );
     const queue = new DeliveryQueue(
       client,
-      new AnnouncementRepository(client),
+      announcements,
       new TranslationRepository(client),
-      new DeliveryJobRepository(client),
+      jobs,
       destinations,
-      new EventLogRepository(client),
-      options.onAnnouncementTerminal
+      { eventLogger, attemptTracker }
     );
     const adapter = new MockWhatsAppAdapter({
       faultModesByTarget: options.faultModesByTarget,
       latencyMs: options.latencyMs,
       botJid: '60100000000@s.whatsapp.net'
     });
-    return { client, directory, queue, adapter };
+    return { client, directory, queue, adapter, eventLogger, attemptTracker, reconciler };
   }
 
   function source(id: string, timestampMs: number): SourceMessageInput {
@@ -110,12 +129,25 @@ describe('Phase 5 delivery queue and dispatcher', () => {
     });
   }
 
+  function createDispatcher(
+    harness: ReturnType<typeof createHarness>,
+    options: Partial<Omit<DispatcherOptions, 'queue' | 'attemptTracker' | 'eventLogger'>> = {}
+  ): DeliveryDispatcher {
+    return new DeliveryDispatcher({
+      ...options,
+      adapter: options.adapter ?? harness.adapter,
+      queue: harness.queue,
+      attemptTracker: harness.attemptTracker,
+      eventLogger: harness.eventLogger
+    });
+  }
+
   it('dispatches chronological announcements and language order', async () => {
     const harness = createHarness();
     persist(harness, announcement('later', 'source-later', 2000));
     persist(harness, announcement('first', 'source-first', 1000));
 
-    await new DeliveryDispatcher({ adapter: harness.adapter, queue: harness.queue, pacingMs: 0 }).dispatchUntilIdle();
+    await createDispatcher(harness, { pacingMs: 0 }).dispatchUntilIdle();
 
     expect(harness.adapter.getSentMessages().map((message) => `${message.targetGroupJid}:${message.payload.type}`)).toEqual([
       '120000000002@g.us:TEXT', '120000000003@g.us:TEXT', '120000000004@g.us:TEXT', '120000000005@g.us:TEXT',
@@ -232,7 +264,7 @@ describe('Phase 5 delivery queue and dispatcher', () => {
     writeFileSync(mediaPath, Buffer.from('synthetic image'));
     const readMedia = vi.fn(async (path: string) => Buffer.from(await import('node:fs/promises').then(fs => fs.readFile(path))));
     persist(harness, announcement('image', 'source-image', 1000, 'IMAGE_ONLY'), mediaPath);
-    const dispatcher = new DeliveryDispatcher({ adapter: harness.adapter, queue: harness.queue, pacingMs: 0, readMedia });
+    const dispatcher = createDispatcher(harness, { pacingMs: 0, readMedia });
 
     await dispatcher.dispatchUntilIdle();
 
@@ -247,7 +279,7 @@ describe('Phase 5 delivery queue and dispatcher', () => {
     writeFileSync(mediaPath, Buffer.from('synthetic caption image'));
     persist(harness, announcement('caption', 'source-caption', 1000, 'IMAGE_CAPTION'), mediaPath);
 
-    await new DeliveryDispatcher({ adapter: harness.adapter, queue: harness.queue, pacingMs: 0 }).dispatchOnce();
+    await createDispatcher(harness, { pacingMs: 0 }).dispatchOnce();
 
     expect(harness.adapter.getSentMessages()[0]?.payload).toMatchObject({
       type: 'IMAGE',
@@ -258,7 +290,7 @@ describe('Phase 5 delivery queue and dispatcher', () => {
   it('marks announcements completed or partially failed after all jobs are terminal', async () => {
     const complete = createHarness();
     persist(complete, announcement('complete', 'source-complete', 1000));
-    const completeDispatcher = new DeliveryDispatcher({ adapter: complete.adapter, queue: complete.queue, pacingMs: 0 });
+    const completeDispatcher = createDispatcher(complete, { pacingMs: 0 });
     await completeDispatcher.dispatchUntilIdle();
     expect(complete.client.database.prepare(
       'SELECT status FROM announcements WHERE id = ?'
@@ -269,7 +301,7 @@ describe('Phase 5 delivery queue and dispatcher', () => {
     partial.client.database.prepare(
       "UPDATE delivery_jobs SET status = 'failed_permanent' WHERE announcement_id = ? AND language_code = 'ms'"
     ).run('partial');
-    const partialDispatcher = new DeliveryDispatcher({ adapter: partial.adapter, queue: partial.queue, pacingMs: 0 });
+    const partialDispatcher = createDispatcher(partial, { pacingMs: 0 });
     await partialDispatcher.dispatchUntilIdle();
     expect(partial.client.database.prepare(
       'SELECT status FROM announcements WHERE id = ?'
@@ -288,7 +320,7 @@ describe('Phase 5 delivery queue and dispatcher', () => {
     const job = harness.queue.claimNext('single-destination-worker');
     if (!job) throw new Error('Expected the remaining delivery job to be claimable');
     harness.queue.markSent(job.id, 'outgoing-single-destination');
-    harness.queue.reconcileAnnouncementStatus(job.id);
+    harness.reconciler.reconcileAnnouncementStatus(job.id);
 
     expect(harness.client.database.prepare(
       'SELECT status FROM announcements WHERE id = ?'
@@ -299,9 +331,7 @@ describe('Phase 5 delivery queue and dispatcher', () => {
   it('keeps queued work untouched when the delivery kill switch is active', async () => {
     const harness = createHarness();
     persist(harness, announcement('paused', 'source-paused', 1000));
-    const dispatcher = new DeliveryDispatcher({
-      adapter: harness.adapter,
-      queue: harness.queue,
+    const dispatcher = createDispatcher(harness, {
       pacingMs: 0,
       killSwitch: true
     });
@@ -316,7 +346,7 @@ describe('Phase 5 delivery queue and dispatcher', () => {
   it('retries only the transiently failed language destination', async () => {
     const harness = createHarness({ faultModesByTarget: { [destinations.ta]: 'TRANSIENT_ERROR' } });
     persist(harness, announcement('retry', 'source-retry', 1000));
-    const dispatcher = new DeliveryDispatcher({ adapter: harness.adapter, queue: harness.queue, pacingMs: 0 });
+    const dispatcher = createDispatcher(harness, { pacingMs: 0 });
 
     await dispatcher.dispatchUntilIdle();
     expect(harness.client.database.prepare("SELECT status FROM delivery_jobs WHERE language_code = 'ta'").get())
@@ -325,7 +355,7 @@ describe('Phase 5 delivery queue and dispatcher', () => {
 
     harness.client.database.prepare("UPDATE delivery_jobs SET next_attempt_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE language_code = 'ta'").run();
     const faultless = new MockWhatsAppAdapter();
-    const retryDispatcher = new DeliveryDispatcher({ adapter: faultless, queue: harness.queue, pacingMs: 0 });
+    const retryDispatcher = createDispatcher(harness, { adapter: faultless, pacingMs: 0 });
     await retryDispatcher.dispatchUntilIdle();
     expect(faultless.getSentMessages()).toHaveLength(1);
     expect(harness.client.database.prepare("SELECT status FROM delivery_jobs WHERE language_code = 'ta'").get())
@@ -353,7 +383,7 @@ describe('Phase 5 delivery queue and dispatcher', () => {
   it('records safe retry decision logs for retryable and terminal outcomes', async () => {
     const harness = createHarness({ faultModesByTarget: { [destinations.ta]: 'TRANSIENT_ERROR' } });
     persist(harness, announcement('retry-log', 'source-retry-log', 1000));
-    await new DeliveryDispatcher({ adapter: harness.adapter, queue: harness.queue, pacingMs: 0 }).dispatchUntilIdle();
+    await createDispatcher(harness, { pacingMs: 0 }).dispatchUntilIdle();
 
     const event = harness.client.database.prepare(`
       SELECT event_type, details_json
@@ -375,7 +405,7 @@ describe('Phase 5 delivery queue and dispatcher', () => {
   it('holds ambiguous sends as uncertain and recovers expired leases as uncertain', async () => {
     const harness = createHarness({ faultModesByTarget: { [destinations.ms]: 'AMBIGUOUS_TIMEOUT' } });
     persist(harness, announcement('uncertain', 'source-uncertain', 1000));
-    const dispatcher = new DeliveryDispatcher({ adapter: harness.adapter, queue: harness.queue, pacingMs: 0 });
+    const dispatcher = createDispatcher(harness, { pacingMs: 0 });
     await dispatcher.dispatchOnce();
     expect(harness.client.database.prepare("SELECT status FROM delivery_jobs WHERE language_code = 'ms'").get())
       .toEqual({ status: 'uncertain' });
@@ -386,7 +416,7 @@ describe('Phase 5 delivery queue and dispatcher', () => {
       "SELECT id FROM delivery_jobs WHERE announcement_id = 'crashed'"
     ).all() as Array<{ id: string }>;
     for (const [index, job] of crashedJobs.entries()) {
-      harness.queue.startAttempt(job.id, index + 1);
+      harness.attemptTracker.startAttempt(job.id, index + 1);
     }
     harness.client.database.prepare("UPDATE delivery_jobs SET status = 'sending', lease_expires_at = '2000-01-01T00:00:00.000Z' WHERE announcement_id = 'crashed'").run();
     expect(harness.queue.recoverOrphanedJobs()).toBe(4);
@@ -415,13 +445,11 @@ describe('Phase 5 delivery queue and dispatcher', () => {
   it('quarantines confirmed sends when sent-state persistence fails', async () => {
     const harness = createHarness();
     persist(harness, announcement('post-send-persist', 'source-post-send-persist', 1000));
-    vi.spyOn(harness.queue, 'markAttemptSent').mockImplementation(() => {
+    vi.spyOn(harness.attemptTracker, 'markAttemptSent').mockImplementation(() => {
       throw new Error('synthetic database failure');
     });
 
-    const dispatcher = new DeliveryDispatcher({
-      adapter: harness.adapter,
-      queue: harness.queue,
+    const dispatcher = createDispatcher(harness, {
       pacingMs: 0
     });
     expect(await dispatcher.dispatchOnce()).toBe('uncertain');
@@ -533,7 +561,7 @@ describe('Phase 5 delivery queue and dispatcher', () => {
       WHERE announcement_id = 'invalid-persisted' AND language_code = 'ms'
     `).run();
 
-    const dispatcher = new DeliveryDispatcher({ adapter: harness.adapter, queue: harness.queue, pacingMs: 0 });
+    const dispatcher = createDispatcher(harness, { pacingMs: 0 });
     await dispatcher.dispatchOnce();
 
     expect(harness.adapter.getSentMessages()).toHaveLength(0);
@@ -563,9 +591,7 @@ describe('Phase 5 delivery queue and dispatcher', () => {
       waSourceSentTimestampMs: 1000
     });
 
-    const dispatcher = new DeliveryDispatcher({
-      adapter: harness.adapter,
-      queue: harness.queue,
+    const dispatcher = createDispatcher(harness, {
       pacingMs: 0,
       tracerForJob: (job) => job.languageCode === 'ms' ? tracer : undefined
     });
@@ -594,9 +620,7 @@ describe('Phase 5 delivery queue and dispatcher', () => {
     const harness = createHarness({ latencyMs: 25 });
     const value = announcement('drain-active', 'source-drain-active', 1000);
     persist(harness, value);
-    const dispatcher = new DeliveryDispatcher({
-      adapter: harness.adapter,
-      queue: harness.queue,
+    const dispatcher = createDispatcher(harness, {
       pacingMs: 0
     });
 
@@ -610,14 +634,14 @@ describe('Phase 5 delivery queue and dispatcher', () => {
   it('records successful attempts and does not reopen a failed operation on retry', async () => {
     const harness = createHarness({ faultModesByTarget: { [destinations.ta]: 'TRANSIENT_ERROR' } });
     persist(harness, announcement('attempt-retry', 'source-attempt-retry', 1000));
-    const firstDispatcher = new DeliveryDispatcher({ adapter: harness.adapter, queue: harness.queue, pacingMs: 0 });
+    const firstDispatcher = createDispatcher(harness, { pacingMs: 0 });
     await firstDispatcher.dispatchUntilIdle();
     harness.client.database.prepare(`
       UPDATE delivery_jobs
       SET next_attempt_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
       WHERE language_code = 'ta'
     `).run();
-    const secondDispatcher = new DeliveryDispatcher({ adapter: new MockWhatsAppAdapter(), queue: harness.queue, pacingMs: 0 });
+    const secondDispatcher = createDispatcher(harness, { adapter: new MockWhatsAppAdapter(), pacingMs: 0 });
     await secondDispatcher.dispatchUntilIdle();
 
     expect(harness.client.database.prepare(`
@@ -641,9 +665,7 @@ describe('Phase 5 delivery queue and dispatcher', () => {
     vi.spyOn(tracer, 'finalizeJourney').mockImplementation(() => {
       throw new Error('synthetic telemetry failure');
     });
-    const dispatcher = new DeliveryDispatcher({
-      adapter: harness.adapter,
-      queue: harness.queue,
+    const dispatcher = createDispatcher(harness, {
       pacingMs: 0,
       tracerForJob: (job) => job.languageOrder === 4 ? tracer : undefined
     });
@@ -687,7 +709,7 @@ describe('Phase 5 delivery queue and dispatcher', () => {
     });
     const clearIntervalMock = vi.fn();
     const recover = vi.spyOn(harness.queue, 'recoverOrphanedJobs').mockReturnValue(2);
-    const scheduler = new DeliveryRecoveryScheduler(harness.queue, {
+    const scheduler = new DeliveryRecoveryScheduler(harness.queue, harness.eventLogger, {
       intervalMs: 60_000,
       setInterval: setIntervalMock,
       clearInterval: clearIntervalMock
@@ -708,7 +730,7 @@ describe('Phase 5 delivery queue and dispatcher', () => {
     vi.spyOn(harness.queue, 'recoverOrphanedJobs').mockImplementation(() => {
       throw new Error('synthetic recovery failure');
     });
-    const scheduler = new DeliveryRecoveryScheduler(harness.queue, {
+    const scheduler = new DeliveryRecoveryScheduler(harness.queue, harness.eventLogger, {
       setInterval: vi.fn(() => 1 as unknown as ReturnType<typeof setInterval>),
       clearInterval: vi.fn()
     });
