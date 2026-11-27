@@ -486,3 +486,132 @@ production-database validation.
 The [remediation plan](./remediation-plan.md) remains authoritative for phase
 scope and acceptance criteria; this report records review findings and their
 disposition.
+
+## Independent Post-Implementation Audit — R6
+
+**Review target:** commit `e317220`
+
+**Scope:** Independent review of R6 against its plan, architecture, reliability
+and adapter boundaries, with attention to operational consequences and
+downstream contracts. This section supplements rather than replaces the
+implementation-time R6 review above.
+
+**Independent verification:** `npm test` — 13 files / 120 tests passed;
+`npm run typecheck` passed. No live WhatsApp account or production data was
+used. These checks do not exercise process-crash recovery, memory pressure,
+or a real adapter retry/replay path.
+
+### Finding R6-D — Media size and queue limits do not bound memory use
+
+- **Severity:** High
+- **Finding:** Baileys downloads image bytes in `BaileysWhatsAppAdapter.handleUpsert()`
+  before `normalizeUpsert()` enforces `MAX_MEDIA_BYTES`. The default limit is
+  10 MiB, while `MAX_INGESTION_QUEUE_SIZE` defaults to 100 items. Each queued
+  item retains its media buffer until it is processed, so the pending queue
+  alone can retain roughly 1,000 MiB of image bytes at those defaults. The
+  limit is item-count based, not byte based. There is also an in-flight
+  retention gap: `MessageIngestor.process()` passes a buffer-free clone to the
+  pipeline, but `drainQueue()` still holds the original `item.message` while
+  awaiting processing.
+- **Impact:** A burst of large images can cause substantial resident-memory
+  growth or process termination. The post-download size check does not protect
+  memory or bandwidth from oversized media.
+- **Recommendation:** Enforce a safe media bound before or during download,
+  add a byte-weighted ingestion budget (or an equivalently strict bounded
+  media-spooling design), and release the queued item's buffer reference once
+  persistence no longer needs it. Add adapter-level oversized-media and
+  queued-media pressure tests.
+
+### Finding R6-E — Backpressure and process failure can lose unpersisted input
+
+- **Severity:** High
+- **Finding:** Queue-full admission resolves with `{ accepted: false,
+  reason: 'queue_full' }`, but `MessageIngestor.attach()` discards that result.
+  The adapter therefore sees a fulfilled handler and has no retry/replay signal.
+  In addition, accepted items remain only in the in-memory queue until
+  `IngestionGatekeeper.evaluate()` persists them after dequeue; a process
+  failure while they wait loses those queued items. The current startup path
+  has no durable ingestion-queue recovery for them.
+- **Impact:** Queue saturation or a process restart during a backlog can lose
+  source events without creating a source-message or announcement record.
+  Logging the saturation warning does not provide a recovery mechanism.
+- **Recommendation:** Make admission durable before treating an event as
+  accepted, or provide a verified upstream replay/retry contract. Propagate
+  queue rejection to that mechanism and test saturation plus restart with
+  queued messages. The R6 rejection behavior is implemented as planned, but
+  the plan does not establish a safe loss/replay contract for this adapter.
+
+### Finding R6-F — Manual uncertain resolution is not reflected in attempt history
+
+- **Severity:** Medium
+- **Finding:** `DeliveryQueue.resolveUncertain()` updates the delivery job,
+  logs the state change, and reconciles the announcement, but does not attach
+  the resolution to its `delivery_attempts` record. The attempt remains
+  `uncertain` after the job is resolved. The resolver also has no parameter
+  for an outgoing message ID when an operator confirms `sent`.
+- **Impact:** Job and attempt history can communicate different resolution
+  states, and a known outgoing ID cannot be recorded through this resolution
+  path. Keeping the original attempt outcome as “uncertain” may be historically
+  accurate, but the schema/API currently provides no linked resolution detail
+  for consumers to distinguish “still unresolved” from “resolved manually.”
+- **Recommendation:** Preserve the original attempt observation, but persist
+  explicit resolution metadata (including an outgoing ID when known) and
+  expose it consistently to future operational consumers.
+
+### Finding R6-G — Operator documentation contradicts the safe resolver contract
+
+- **Severity:** High (future integration hazard)
+- **Finding:** R6's resolver accepts only `sent` or `failed_permanent`, but
+  `docs/architecture.md` and
+  `docs/admin_panel_architecture_phased_execution_plan.md` still describe
+  resetting an `uncertain` job to `pending`.
+- **Impact:** A dashboard or CLI implemented from those documents could
+  re-send a message that WhatsApp already accepted, violating the
+  no-blind-retry invariant and creating duplicate broadcasts. No such
+  operator action is implemented by this R6 code.
+- **Recommendation:** Correct both documents before implementing the
+  operator surface. Keep uncertain resolution restricted to verified
+  outcomes; do not make `uncertain -> pending` a retry action.
+
+### Finding R6-H — Missing media recovery is not resumable through the recovery API
+
+- **Severity:** Medium
+- **Finding:** When an interrupted `IMAGE_ONLY` announcement has no available
+  media file, recovery changes it to `held_validation_failed`. The recovery
+  query selects only `processing` announcements, so restoring the file later
+  does not make that announcement eligible for another `recoverInterrupted()`
+  pass. Separately, `isAvailableMediaFile()` rethrows filesystem errors other
+  than `ENOENT`; because recovery runs during `Application.start()`, such an
+  error can fail startup and mark that application instance as startup-failed.
+- **Impact:** A temporary media outage can leave work stranded without an
+  implemented retry path, while a permissions or I/O error can prevent the
+  service from starting.
+- **Recommendation:** Define a resumable media-unavailable state and an
+  explicit retry path. Classify non-`ENOENT` filesystem failures so they are
+  visible and do not silently become “missing”; decide and document whether
+  they should block service startup.
+
+### Finding R6-I — Queue-depth tracing is not an operational depth gauge
+
+- **Severity:** Low
+- **Finding:** R6 records queue depth in per-message trace checkpoints and
+  saturation warnings. It does not expose a current depth through
+  `HealthMonitor`; the architecture's `fifoIngestionDepth` health field is
+  absent from the implementation.
+- **Impact:** Operators cannot inspect a live or stalled queue through the
+  health snapshot. Trace checkpoints can show recent depth at dequeue, but do
+  not provide a current gauge. The plan's telemetry requirement is partially
+  met by trace data, but not as an aggregate health metric.
+- **Recommendation:** Before relying on the documented health contract,
+  expose a safe current queue-depth gauge and keep the architecture and
+  implementation aligned.
+
+### Independent release assessment
+
+The earlier R6-A content-hash policy risk, R6-B media-hold status semantics,
+and R6-C missing operator surface remain open. The independent pass confirms
+the content-hash tradeoff and adds the recovery limitation in R6-H. Despite
+the passing synthetic suite and typecheck, R6 should not be treated as
+production-ready until the memory bound and message-loss/replay behavior
+(R6-D and R6-E) are resolved or explicitly accepted with a tested operational
+mitigation. R6-G should be corrected before dashboard/CLI work proceeds.
