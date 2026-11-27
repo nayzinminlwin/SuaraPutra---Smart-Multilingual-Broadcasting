@@ -615,3 +615,38 @@ the passing synthetic suite and typecheck, R6 should not be treated as
 production-ready until the memory bound and message-loss/replay behavior
 (R6-D and R6-E) are resolved or explicitly accepted with a tested operational
 mitigation. R6-G should be corrected before dashboard/CLI work proceeds.
+
+### R6 findings mapped to upcoming phases
+
+The following mapping compares each open finding with the explicit R7 and R8
+tasks in the [remediation plan](./remediation-plan.md). A broad phase title or
+a potentially related test is not treated as a committed fix.
+
+| Finding | R7/R8 plan coverage | Disposition |
+|---|---|---|
+| **R6-A — Global content-hash deduplication** | Neither phase specifies changing the deduplication scope or policy. | **Not planned.** Decide whether identical content across source groups or separate legitimate notices may be suppressed. |
+| **R6-B — Media absence represented as `held_validation_failed`** | Neither phase adds a media-specific held state. R8's `MediaError` work classifies errors but does not define announcement lifecycle states. | **Not planned.** Keep as an explicit schema/status decision. |
+| **R6-C — No operator surface for uncertain resolution** | R8 adds visibility and requeue for `failed_permanent` jobs; it does not add an authenticated uncertain-resolution workflow. | **Not planned.** Do not treat the dead-letter queue task as resolving this finding. |
+| **R6-D — Media downloads and item-count queue do not bound memory** | R7 adds queue-depth metrics and burst-ingestion tests; R8 adds a delivery media-cache limit. Neither specifies a pre-download size check, ingress byte budget, or release of the in-flight queue buffer reference. | **Not planned.** The delivery cache limit does not fix ingress memory pressure. |
+| **R6-E — Queue saturation/restart can lose unpersisted input** | R7 adds `drainAndStop()`, recovery tests, and a shutdown/restart integration test. The task describes waiting for the current ingestion, but does not explicitly guarantee draining all pending entries, durable queue admission, or retry/replay on `queue_full`. | **Partially covered, not solved.** R7 should test pending-queue shutdown behavior, but durable admission or a verified replay contract remains unplanned. |
+| **R6-F — Resolution missing from delivery-attempt history** | R7 tests announcement reconciliation and orphaned-job recovery; R8's dead-letter work concerns permanently failed jobs. Neither specifies recording manual uncertain resolution or an outgoing ID. | **Not planned.** Add explicit resolution history and ID handling to a future authorized scope. |
+| **R6-G — Docs allow uncertain-to-pending reset** | R8 is titled “Polish & Documentation,” but its task list does not name this contradiction or require aligning the operator contract. | **Not explicitly planned.** Add this correction to the R8 checklist before relying on R8 to close it. |
+| **R6-H — Missing-media recovery is not resumable; other filesystem errors can block startup** | R7 adds recovery tests, including a shutdown/recovery/restart cycle. R8 adds a media error type. Neither specifies retrying a held announcement after media restoration or handling non-`ENOENT` errors without losing service availability. | **Partially covered by tests/error classification only.** The recovery lifecycle and startup policy remain unspecified. |
+| **R6-I — Queue depth is not a current health gauge** | R7 explicitly adds a periodic metrics collector that logs queue depth every 60 seconds. Its health-check task does not add ingestion depth to `HealthSnapshot`, and the Prometheus endpoint is optional. | **Partially planned.** The periodic metric is planned; a live health/API gauge matching the architecture contract is not guaranteed. |
+
+### Recommendation before proceeding
+
+R7 is the next phase in the plan, but it does not implicitly remediate the
+high-severity R6-D and R6-E risks. For production readiness, prioritize a
+focused R6 follow-up before treating the system as safe to deploy: bound media
+memory before/during download and define how accepted/rejected inbound events
+survive saturation and restart. The latter requires an explicit decision
+between durable admission and a verified replay contract; neither is selected
+by the current plan. Then update the plan with the approved scope and tests.
+
+R7 may proceed as observability/testing work only if those R6 risks remain
+visible as blockers rather than being assumed covered by its metrics,
+shutdown, or recovery-test tasks. Before dashboard/CLI work, correct R6-G and
+provide a safe uncertain-resolution contract. R6-A, R6-B, R6-C, R6-F, and the
+uncovered portions of R6-H/R6-I also remain open after R8 unless their
+individual follow-up is added and verified.
