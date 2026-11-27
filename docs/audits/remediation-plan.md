@@ -2,9 +2,9 @@
 
 **Project:** SuaraPutra -- Smart Multilingual Broadcasting
 **Document Path:** `docs/audits/remediation-plan.md`
-**Version:** 1.1.0
+**Version:** 1.2.0
 **Created:** 24 November 2026
-**Last Updated:** 25 November 2026
+**Last Updated:** 27 November 2026
 **Based On:** [Architectural Audit -- Executive Summary](./00-executive-summary.md)
 **Executing Agent:** `gpt-6-luna`
 
@@ -61,8 +61,7 @@ This plan provides an ordered, phase-gated remediation of all **34 findings** (3
 | **R4** | Database & Data Integrity | 1 CRITICAL, 2 HIGH, 3 MEDIUM | 6-8 | Medium -- additive migration required |
 | **R5** | AI Pipeline Hardening | 2 HIGH, 4 MEDIUM | 4-5 | Low -- isolated module |
 | **R6** | Ingestion Pipeline Improvements | 2 HIGH, 4 MEDIUM | 3-5 | Medium -- touches queue logic |
-| **R7** | Observability, Testing & Security | 2 HIGH, 3 MEDIUM | 8-12 | Low -- additive changes |
-| **R8** | Polish & Documentation | 2 MEDIUM, 6 LOW | 5-8 | Low -- cosmetic/defensive |
+| **R7** | Final Polish | 5 HIGH, 4 MEDIUM, 6 LOW | 8-12 | Low -- focused additive changes |
 
 ---
 
@@ -541,75 +540,87 @@ npm run typecheck
 
 ---
 
-### PHASE R7: Observability, Testing & Security
+### PHASE R7: Final Polish
 
-**Objective:** Replace all `console.*` calls with structured Pino logging, expand health checks, scrub PII from event logs, and fill critical test coverage gaps.
+**Objective:** Complete the focused logging, shutdown, delivery-recovery, edge-case, and documentation work that offers practical reliability value without adding operational infrastructure.
 
 **Audit References:**
 - [06-observability-testing-security.md, Finding 1 -- `console.*` Instead of Logger](./06-observability-testing-security.md) [HIGH]
 - [06-observability-testing-security.md, Finding 4 -- PII Not Scrubbed From Event Logs](./06-observability-testing-security.md) [HIGH]
 - [06-observability-testing-security.md, Finding 5 -- Test Coverage Gaps](./06-observability-testing-security.md) [HIGH]
-- [06-observability-testing-security.md, Finding 2 -- Health Check Missing AI/DB/Disk](./06-observability-testing-security.md) [MEDIUM]
-- [06-observability-testing-security.md, Finding 3 -- No Structured Metrics Export](./06-observability-testing-security.md) [MEDIUM]
 - [06-observability-testing-security.md, Finding 10 -- Shutdown Doesn't Wait for Ingestion](./06-observability-testing-security.md) [MEDIUM]
+- [01-service-wiring.md, Finding 5 -- LANGUAGE_ORDER Duplicated](./01-service-wiring.md) [MEDIUM]
+- [04-delivery-queue.md, Finding 4 -- No Dead Letter Queue](./04-delivery-queue.md) [HIGH]
+- [04-delivery-queue.md, Finding 7 -- Empty Caption Throws Permanent](./04-delivery-queue.md) [MEDIUM]
+- [04-delivery-queue.md, Finding 8 -- Reconnection No Max Attempts](./04-delivery-queue.md) [MEDIUM]
+- [01-service-wiring.md, Finding 9 -- No `process.exit()` After Shutdown](./01-service-wiring.md) [LOW]
+- [03-ai-pipeline.md, Finding 8 -- `assertResponseContract` Dead Code](./03-ai-pipeline.md) [LOW]
+- [04-delivery-queue.md, Finding 9 -- RetryPolicy Off-by-One Documentation](./04-delivery-queue.md) [LOW]
+- [04-delivery-queue.md, Finding 10 -- `stopAndDrain` One-Way Flag](./04-delivery-queue.md) [LOW]
+- [06-observability-testing-security.md, Finding 9 -- Truncated SHA-256 Documentation](./06-observability-testing-security.md) [LOW]
+- [06-observability-testing-security.md, Finding 6 -- `.env.example` Fake Values](./06-observability-testing-security.md) [LOW]
+- [remediation-phase-audits.md, Finding R6-G -- Operator Documentation Contradicts Safe Resolver Contract](./remediation-phase-audits.md) [HIGH]
 
 #### R7.1 Implementation Tasks
 
-1. **Replace all `console.*` with Pino logger:**
-   - **`src/observability/telemetry.ts`:** Inject `Logger` into `PipelineTracer`. Replace `console.log` with `logger.debug()` and `console.error` with `logger.error()`. Include `traceId` as a structured field.
-   - **`src/ai/ai-processor.ts`:** Replace `console.warn` with `logger.warn()`.
-   - **`src/delivery/dispatcher.ts`:** Replace `console.error` with `logger.error()`.
-   - **`src/delivery/queue.ts`:** Replace `console.error` with `logger.error()`.
-   - **`src/app.ts`:** Replace `console.log` in shutdown handler with `logger.info()`.
-   - **Any other files** using `console.*` -- search with: `grep -rn "console\.\(log\|warn\|error\|info\)" src/`.
-   - After completion, add an ESLint rule `no-console: error` to prevent future regressions.
+1. **Replace `console.*` calls with Pino (`src/`):**
+   - Replace all application `console.*` calls with the appropriate Pino logger methods.
+   - Preserve useful trace context as structured fields, including `traceId` where available.
+   - Verify with a repository search; do not add an ESLint rule.
+   - In event logs, truncate persisted error messages to 200 characters; do not add a general-purpose PII masking framework.
 
-2. **Add PII scrubbing to event logs (`src/database/repositories/event-log.repo.ts`):**
-   - Create a `sanitizeEventDetails(details: Record<string, unknown>): Record<string, unknown>` function.
-   - Truncate `errorMessage` to 200 characters and strip any embedded user content.
-   - Mask phone numbers/JIDs if present (keep last 4 digits).
-   - Apply before `JSON.stringify(input.details)`.
+2. **Drain ingestion during graceful shutdown (`src/ingestion/message-ingestor.ts`, `src/app.ts`):**
+   - Add `drainAndStop()` to reject newly arriving messages and wait for the in-progress ingestion to finish, with a bounded timeout.
+   - Await it in `stop()` before disconnecting the WhatsApp adapter and closing dependent resources.
 
-3. **Expand health checks (`src/observability/health.ts`):**
-   - **Database liveness:** `this.client.prepare('SELECT 1').get()`.
-   - **AI provider health:** Check if `AI_API_KEY` is configured and non-empty (a full API probe is optional).
-   - **Disk space:** Use `fs.statfsSync()` or equivalent to check free space on `MEDIA_STORAGE_DIR`.
-   - Return health status as `'healthy' | 'degraded' | 'unhealthy'`.
+3. **Exit after shutdown (`src/app.ts`):**
+   - Call `process.exit(0)` after successful shutdown.
+   - If shutdown has not completed within 30 seconds, force exit with `process.exit(1)`.
+   - Ensure the normal shutdown path flushes pending logger output before exiting.
 
-4. **Add `MetricsCollector` or periodic log-based metrics (`src/observability/metrics.ts`):**
-   - Aggregate and log at INFO level every 60 seconds:
-     - Messages ingested (by kind, by outcome)
-     - Queue depth
-     - Delivery success/failure rate
-     - AI processing latency (average over window)
-   - If `WEB_ADMIN_ENABLED`, expose a `/metrics` endpoint (Prometheus format, optional for this phase).
+4. **Deduplicate `LANGUAGE_ORDER` (`src/config/languages.ts`):**
+   - Define `LANGUAGE_ORDER` once and import it in `src/routing/message-router.ts` and `src/ingestion/message-ingestor.ts`.
 
-5. **Fix graceful shutdown to wait for ingestion (`src/app.ts`):**
-   - Add a `drainAndStop()` method to `MessageIngestor` that:
-     - Sets a `shuttingDown` flag to reject new messages.
-     - Waits for the current in-progress ingestion to complete (with a timeout).
-   - Call `await this.ingestor.drainAndStop()` in `stop()` before disconnecting the adapter.
+5. **Treat an empty caption as null (`src/delivery/dispatcher.ts`):**
+   - In `reconstruct()`, treat `textContent === ''` as `null` so an image is sent without a caption instead of failing validation.
 
-6. **Fill critical test coverage gaps (`tests/`):**
-   - Add unit tests for:
-     - `recoverInterrupted()` -- full recovery flow with multiple announcement states.
-     - `reconcileAnnouncementStatus()` -- verify terminal state detection for all combinations.
-     - `recoverOrphanedJobs()` -- verify lease expiry transitions to `uncertain`.
-   - Add integration tests for:
-     - Shutdown --> recovery --> restart cycle (verify interrupted announcements are recovered).
-     - Concurrent burst ingestion (inject 10 messages rapidly, verify FIFO ordering preserved).
+6. **Bound WhatsApp reconnect attempts (`src/whatsapp/baileys-client.ts`):**
+   - Set the maximum to 100 attempts; after the limit, transition to the closed state and log a FATAL error.
+
+7. **Add a minimal dead-letter workflow (`src/database/`, `src/delivery/`):**
+   - Add `failed_permanently_at` to `delivery_jobs` through an additive migration.
+   - Add `listFailedJobs(limit: number)` for operator visibility and `requeue(jobId: string)` for `failed_permanent` jobs.
+   - Requeue by resetting the job to `pending` with `attempts = 0`; preserve historical attempt records.
+
+8. **Merge `assertResponseContract` checks (`src/ai/ai-processor.ts`):**
+   - Replace the overlapping score/translation checks with one coherent guard.
+
+9. **Apply focused documentation and placeholder updates:**
+   - Document that `stopAndDrain()` is one-way and a new dispatcher instance is required to restart.
+   - Explain why a 32-hex-character SHA-256 prefix is sufficient at the current scale.
+   - Document that `job.attempts` is incremented by `claimNext()` before `RetryPolicy` evaluates it.
+   - Ensure `.env.example` uses clearly fake placeholder JIDs.
+   - Correct the R6-G contradiction in `docs/architecture.md` and `docs/admin_panel_architecture_phased_execution_plan.md`: uncertain deliveries may only be resolved to a verified `sent` or `failed_permanent` outcome; do not document `uncertain -> pending` as a retry action.
+
+10. **Add critical-path recovery tests (`tests/`):**
+    - Cover representative recovery paths for `recoverInterrupted()`, including the key persisted announcement states.
+    - Cover terminal-state reconciliation in `reconcileAnnouncementStatus()`.
+    - Cover lease-expiry recovery to `uncertain` in `recoverOrphanedJobs()`.
+    - Keep these focused on critical paths; exhaustive state combinations and additional shutdown/restart or burst-ingestion integration suites are out of scope.
 
 #### R7.2 Deliverables Checklist
 
-- [ ] Zero `console.log`, `console.warn`, or `console.error` calls remain in `src/`.
-- [ ] All trace output uses Pino logger with structured `traceId` field.
-- [ ] `no-console` ESLint rule added (or equivalent linting check).
-- [ ] `sanitizeEventDetails()` applied to all event log inserts.
-- [ ] Health check verifies database, AI config, and disk space.
-- [ ] Periodic metrics logged at INFO level every 60 seconds.
-- [ ] `stop()` calls `ingestor.drainAndStop()` before disconnecting.
-- [ ] New tests for `recoverInterrupted()`, `reconcileAnnouncementStatus()`, `recoverOrphanedJobs()`.
-- [ ] New integration test for shutdown --> recovery --> restart cycle.
+- [ ] All application `console.*` calls are replaced with Pino; no ESLint `no-console` rule is required.
+- [ ] Persisted event-log error messages are truncated to 200 characters without a general-purpose PII masking framework.
+- [ ] `stop()` awaits `ingestor.drainAndStop()` before disconnecting.
+- [ ] Successful shutdown exits with code 0; shutdown exceeding 30 seconds is forced with exit code 1.
+- [ ] `LANGUAGE_ORDER` has one definition in `src/config/languages.ts`.
+- [ ] Empty image captions are treated as `null`.
+- [ ] WhatsApp reconnection stops after 100 attempts.
+- [ ] Additive migration and `listFailedJobs()` / `requeue()` support `failed_permanent` jobs without deleting attempt history.
+- [ ] `assertResponseContract` has one coherent guard.
+- [ ] Documentation comments, fake `.env.example` values, and the R6-G operator-contract correction are completed.
+- [ ] Focused critical-path tests cover `recoverInterrupted()`, `reconcileAnnouncementStatus()`, and `recoverOrphanedJobs()`.
 - [ ] All tests pass: `npm test`.
 
 #### R7.3 Verification
@@ -617,131 +628,24 @@ npm run typecheck
 ```bash
 npm test
 npm run typecheck
-grep -rn "console\.\(log\|warn\|error\|info\)" src/   # Should return 0 results
+npm run build
+rg "console\." src
 ```
 
-- Run the full test suite and verify >=20% more test cases than before this phase.
-- Trigger a graceful shutdown during an active AI call -- verify the call completes before the database closes.
-- Insert event log entries with fake PII -- verify the stored JSON has masked/truncated values.
+- Confirm the logger search returns no application `console.*` calls.
+- Verify shutdown drains the active ingestion before disconnecting, exits successfully afterward, and enforces the 30-second forced-exit path.
+- Verify the additive migration applies without altering existing job or attempt data, and requeue is limited to `failed_permanent` jobs.
+- Verify reconnect attempts stop at 100 and empty captions are delivered as null.
+- Verify persisted event-log error text is truncated to 200 characters.
+- Verify the selected recovery tests exercise each listed critical path.
+- Confirm both operator-facing documents describe only verified outcomes for uncertain deliveries.
 
 #### R7.4 Risk Notes
 
-- **Low risk** -- these are mostly additive changes.
-- **Logger injection** into `PipelineTracer` requires updating all call sites that create tracers.
-- **Test additions** may expose previously hidden bugs -- these should be logged but not block the phase.
-- **Dependency:** Requires R3 (decomposition) for clean logger injection into extracted classes.
-
----
-
-### PHASE R8: Polish & Documentation
-
-**Objective:** Address remaining LOW-severity findings, improve error classification, add defensive documentation, and handle edge-case cleanup.
-
-**Audit References:**
-- [06-observability-testing-security.md, Finding 8 -- Incomplete Error Hierarchy](./06-observability-testing-security.md) [MEDIUM]
-- [01-service-wiring.md, Finding 5 -- LANGUAGE_ORDER Duplicated](./01-service-wiring.md) [MEDIUM]
-- [04-delivery-queue.md, Finding 4 -- No Dead Letter Queue](./04-delivery-queue.md) [HIGH]
-- [04-delivery-queue.md, Finding 6 -- Media Cache No Size Limit](./04-delivery-queue.md) [MEDIUM]
-- [04-delivery-queue.md, Finding 7 -- Empty Caption Throws Permanent](./04-delivery-queue.md) [MEDIUM]
-- [04-delivery-queue.md, Finding 8 -- Reconnection No Max Attempts](./04-delivery-queue.md) [MEDIUM]
-- [01-service-wiring.md, Finding 9 -- No `process.exit()` After Shutdown](./01-service-wiring.md) [LOW]
-- [01-service-wiring.md, Finding 10 -- Recovery Interval Naming](./01-service-wiring.md) [LOW]
-- [03-ai-pipeline.md, Finding 8 -- `assertResponseContract` Dead Code](./03-ai-pipeline.md) [LOW]
-- [03-ai-pipeline.md, Finding 9 -- `MockModelProvider` Memory](./03-ai-pipeline.md) [LOW]
-- [04-delivery-queue.md, Finding 9 -- RetryPolicy Off-by-One Documentation](./04-delivery-queue.md) [LOW]
-- [04-delivery-queue.md, Finding 10 -- `stopAndDrain` One-Way Flag](./04-delivery-queue.md) [LOW]
-- [05-ingestion-dataflow.md, Finding 7 -- `MediaStore.save()` Sync Verification](./05-ingestion-dataflow.md) [LOW]
-- [06-observability-testing-security.md, Finding 6 -- `.env.example` Fake Values](./06-observability-testing-security.md) [LOW]
-- [06-observability-testing-security.md, Finding 9 -- Truncated SHA-256 Documentation](./06-observability-testing-security.md) [LOW]
-
-#### R8.1 Implementation Tasks
-
-1. **Complete the error hierarchy (`src/shared/errors.ts`):**
-   - Add `AiProcessingError extends Error` -- for AI call failures, response parse errors, and schema mismatches.
-   - Add `ConfigurationError extends Error` -- for startup config validation failures.
-   - Add `MediaError extends Error` -- for media download, storage, and size limit failures.
-   - Update call sites that throw generic `new Error(...)` for these categories.
-
-2. **Deduplicate `LANGUAGE_ORDER` (`src/config/languages.ts`):**
-   - Define `LANGUAGE_ORDER` once in `src/config/languages.ts`.
-   - Import it in `src/routing/message-router.ts` and `src/ingestion/message-ingestor.ts`.
-   - Remove inline definitions from both files.
-
-3. **Add dead letter queue pattern (`src/delivery/`):**
-   - Add a `failed_permanently_at` timestamp column to `delivery_jobs` (via additive migration `004_dead_letter.sql` using `ALTER TABLE ADD COLUMN`).
-   - Create a `listFailedJobs(limit: number)` repository method for operator visibility.
-   - Add a `requeue(jobId: string)` method that resets a `failed_permanent` job to `pending` with `attempts = 0`.
-
-4. **Add media cache size limit (`src/delivery/dispatcher.ts`):**
-   - Set a max cache size (e.g., 5 entries).
-   - Use LRU eviction: when inserting entry 6, evict the least recently used.
-
-5. **Treat empty caption as null (`src/delivery/dispatcher.ts`):**
-   - Change `reconstruct()` to treat `textContent === ''` as `null` (send image without caption) instead of throwing `DeliveryValidationError`.
-
-6. **Add max reconnect attempts (`src/whatsapp/baileys-client.ts`):**
-   - Add `MAX_RECONNECT_ATTEMPTS` (default 100).
-   - After max attempts, transition to `close` state and log a FATAL error.
-
-7. **Add `process.exit()` after shutdown (`src/app.ts`):**
-   - After `await application.stop()`, call `process.exit(0)`.
-   - Add a forced exit timeout: if `stop()` takes longer than 30 seconds, call `process.exit(1)`.
-
-8. **Add a dedicated `DELIVERY_RECOVERY_INTERVAL_MS` config (`src/config/env.ts`):**
-   - Replace `DELIVERY_POLL_INTERVAL_MS * 60` with a dedicated config field.
-
-9. **Fix `assertResponseContract` dead code (`src/ai/ai-processor.ts`):**
-   - Merge the two overlapping score/translation checks into a single coherent guard.
-
-10. **Add `clearRequests()` to `MockModelProvider` (`src/ai/model-provider.ts`):**
-    - Add a method to clear the accumulated requests array in tests.
-
-11. **Document `stopAndDrain()` as one-way (`src/delivery/dispatcher.ts`):**
-    - Add JSDoc comment: `/** Stops the dispatcher permanently. Create a new instance to restart. */`.
-
-12. **Document truncated SHA-256 rationale (`src/shared/crypto.ts`):**
-    - Add a code comment explaining why 32 hex chars (128 bits) is sufficient at current scale.
-
-13. **Document RetryPolicy `job.attempts` invariant (`src/delivery/retry-policy.ts`):**
-    - Add a comment: `// Note: job.attempts is already incremented by claimNext() before this method is called`.
-
-14. **Ensure `.env.example` uses fake values (`.env.example`):**
-    - Replace any realistic-looking JIDs with clearly fake ones like `1234567890-0000000000@g.us`.
-
-#### R8.2 Deliverables Checklist
-
-- [ ] `AiProcessingError`, `ConfigurationError`, `MediaError` error classes added.
-- [ ] Zero generic `new Error(...)` for AI, config, or media failures -- all use typed errors.
-- [ ] `LANGUAGE_ORDER` defined once in `src/config/languages.ts`, imported everywhere.
-- [ ] Dead letter queue: `listFailedJobs()` and `requeue()` methods exist (additive migration only).
-- [ ] Media cache capped at 5 entries with LRU eviction.
-- [ ] Empty caption treated as null instead of permanent failure.
-- [ ] WhatsApp reconnection capped at 100 attempts.
-- [ ] `process.exit(0)` after successful shutdown; `process.exit(1)` after 30s timeout.
-- [ ] `DELIVERY_RECOVERY_INTERVAL_MS` config field replaces `* 60` multiplication.
-- [ ] All documentation comments added for: `stopAndDrain()`, SHA-256 truncation, retry off-by-one.
-- [ ] `assertResponseContract` dead code merged into single check.
-- [ ] `.env.example` uses clearly fake placeholder values.
-- [ ] All existing tests pass: `npm test`.
-
-#### R8.3 Verification
-
-```bash
-npm test
-npm run typecheck
-npm run build
-```
-
-- Verify: `grep -rn "new Error(" src/` returns only errors that don't fall into AI/config/media categories.
-- Verify: `grep -rn "LANGUAGE_ORDER" src/` shows only the definition in `languages.ts` and imports elsewhere.
-- Verify: `.env.example` contains no real-looking group JIDs.
-
-#### R8.4 Risk Notes
-
-- **Low risk** -- these are cosmetic, documentation, and defensive improvements.
-- **Dead letter `requeue()`** -- must reset the retry budget and clear previous attempt records.
-- **`process.exit()`** -- ensure no log messages are lost (flush Pino before exiting).
-- **Dependency:** Requires R7 (logger migration) for consistent error logging.
+- **Low risk** -- changes are focused and additive.
+- **Shutdown timeout** -- ensure the timeout cannot trigger after successful shutdown and that normal shutdown logging is flushed.
+- **Dead-letter requeue** -- reset the retry budget while retaining prior attempt history.
+- **Dependency:** Requires R3 (decomposition) for clean logger injection and R4's additive migration conventions where applicable.
 
 ---
 
@@ -755,8 +659,7 @@ npm run build
 | **R4** | Database & Data Integrity | R1 | 3 HIGH, 5 MEDIUM, 1 LOW | `migrations/`, repositories, `health.ts` |
 | **R5** | AI Pipeline Hardening | None (can parallel R3/R4) | 2 HIGH, 5 MEDIUM | `ai/`, `validation/` |
 | **R6** | Ingestion Pipeline | R3 | 2 HIGH, 5 MEDIUM | `ingestion/`, `event-normalizer.ts` |
-| **R7** | Observability & Testing | R3 | 3 HIGH, 3 MEDIUM | `observability/`, `tests/`, `app.ts` |
-| **R8** | Polish & Documentation | R7 | 1 HIGH, 4 MEDIUM, 8 LOW | Various, mostly documentation |
+| **R7** | Final Polish | R3 | 5 HIGH, 4 MEDIUM, 6 LOW | `app.ts`, ingestion, delivery, AI, docs, tests |
 
 ```mermaid
 flowchart LR
@@ -764,8 +667,8 @@ flowchart LR
     R2 --> R3["R3: God Object Decomposition"]
     R1 --> R4["R4: Database & Data Integrity"]
     R3 --> R6["R6: Ingestion Improvements"]
-    R3 --> R7["R7: Observability & Testing"]
-    R7 --> R8["R8: Polish & Documentation"]
+    R3 --> R7["R7: Final Polish"]
+    R4 --> R7
 
     R5["R5: AI Pipeline Hardening"]
 
@@ -776,7 +679,6 @@ flowchart LR
     style R5 fill:#69db7c,color:#333
     style R6 fill:#ffa94d,color:#fff
     style R7 fill:#69db7c,color:#333
-    style R8 fill:#69db7c,color:#333
 ```
 
 > **NOTE:** R5 (AI Pipeline Hardening) has no dependencies on other phases and can be executed in parallel with R3 or R4 to accelerate the schedule.
