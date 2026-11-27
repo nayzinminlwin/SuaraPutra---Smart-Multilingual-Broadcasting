@@ -12,6 +12,15 @@ type DeliveryRow = {
   last_error_code: string | null; last_error_message: string | null; created_at: string;
   sent_at: string | null; updated_at: string;
 };
+
+const DELIVERY_JOB_COLUMNS = [
+  'id', 'announcement_id', 'announcement_seq', 'source_timestamp_ms', 'language_code',
+  'language_order', 'target_group_jid', 'payload_type', 'text_content', 'media_local_path',
+  'media_mime_type', 'idempotency_key', 'status', 'attempts', 'max_attempts',
+  'next_attempt_at', 'lease_owner', 'lease_expires_at', 'outgoing_message_id',
+  'last_error_code', 'last_error_message', 'created_at', 'sent_at', 'updated_at'
+].join(', ');
+
 function map(row: DeliveryRow): DeliveryJob {
   return {
     id: row.id, announcementId: row.announcement_id, announcementSeq: row.announcement_seq,
@@ -32,8 +41,7 @@ export class DeliveryJobRepository {
 
   insert(input: DeliveryJobInput): DeliveryJob {
     try {
-      this.insertRaw(input);
-      return this.findById(input.id) ?? (() => { throw new Error('Inserted delivery job could not be read'); })();
+      return this.insertRaw(input);
     } catch (error) {
       if (error instanceof Error && error.message.includes('UNIQUE constraint failed: delivery_jobs.idempotency_key')) {
         throw new DuplicateRecordError('delivery idempotency key', input.idempotencyKey);
@@ -49,34 +57,41 @@ export class DeliveryJobRepository {
     return this.client.transaction(() => inputs.map((input) => this.insert(input)));
   }
 
-  private insertRaw(input: DeliveryJobInput): void {
-    this.client.prepare(`
+  private insertRaw(input: DeliveryJobInput): DeliveryJob {
+    const row = this.client.prepare(`
       INSERT INTO delivery_jobs
       (id, announcement_id, announcement_seq, source_timestamp_ms, language_code, language_order,
        target_group_jid, payload_type, text_content, media_local_path, media_mime_type, idempotency_key, status, max_attempts)
       VALUES (@id, @announcementId, @announcementSeq, @sourceTimestampMs, @languageCode, @languageOrder,
        @targetGroupJid, @payloadType, @textContent, @mediaLocalPath, @mediaMimeType, @idempotencyKey, 'pending', @maxAttempts)
-    `).run({
+      RETURNING ${DELIVERY_JOB_COLUMNS}
+    `).get({
       ...input, textContent: input.textContent ?? null, mediaLocalPath: input.mediaLocalPath ?? null,
       mediaMimeType: input.mediaMimeType ?? null, maxAttempts: input.maxAttempts ?? 5
-    });
+    }) as DeliveryRow | undefined;
+    if (!row) throw new Error('Inserted delivery job could not be read');
+    return map(row);
   }
 
   findById(id: string): DeliveryJob | null {
-    const row = this.client.prepare('SELECT * FROM delivery_jobs WHERE id = ?').get(id) as DeliveryRow | undefined;
+    const row = this.client.prepare(
+      `SELECT ${DELIVERY_JOB_COLUMNS} FROM delivery_jobs WHERE id = ?`
+    ).get(id) as DeliveryRow | undefined;
     return row ? map(row) : null;
   }
 
   listForAnnouncement(announcementId: string): DeliveryJob[] {
     const rows = this.client.prepare(
-      'SELECT * FROM delivery_jobs WHERE announcement_id = ? ORDER BY language_order ASC'
+      `SELECT ${DELIVERY_JOB_COLUMNS}
+       FROM delivery_jobs WHERE announcement_id = ? ORDER BY language_order ASC`
     ).all(announcementId) as DeliveryRow[];
     return rows.map(map);
   }
 
-  pollNext(): DeliveryJob | null {
+  pollNext(): Pick<DeliveryJob, 'id'> | null {
     const row = this.client.prepare(`
-      SELECT candidate.* FROM delivery_jobs AS candidate
+      SELECT candidate.id
+      FROM delivery_jobs AS candidate
       WHERE candidate.status IN ('pending', 'retry_wait')
         AND candidate.next_attempt_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
         AND NOT EXISTS (
@@ -99,8 +114,8 @@ export class DeliveryJobRepository {
         )
       ORDER BY candidate.source_timestamp_ms ASC, candidate.announcement_seq ASC,
         candidate.language_order ASC LIMIT 1
-    `).get() as DeliveryRow | undefined;
-    return row ? map(row) : null;
+    `).get() as Pick<DeliveryJob, 'id'> | undefined;
+    return row ?? null;
   }
 
   claimNext(leaseOwner: string, leaseSeconds = 45): DeliveryJob | null {
@@ -142,7 +157,8 @@ export class DeliveryJobRepository {
 
   findExpiredSending(): DeliveryJob[] {
     const rows = this.client.prepare(`
-      SELECT * FROM delivery_jobs
+      SELECT ${DELIVERY_JOB_COLUMNS}
+      FROM delivery_jobs
       WHERE status = 'sending'
         AND lease_expires_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
     `).all() as DeliveryRow[];

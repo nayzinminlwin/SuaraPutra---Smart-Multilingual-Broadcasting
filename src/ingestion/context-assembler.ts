@@ -1,12 +1,15 @@
 import { PipelineTracer } from '../observability/telemetry.js';
-import type { SourceMessageRepository } from '../database/repositories/source-message.repo.js';
+import type {
+  SourceMessageContext,
+  SourceMessageRepository
+} from '../database/repositories/source-message.repo.js';
 import type { NormalizedInboundMessage } from '../whatsapp/adapter.js';
 import type { SourceMessage } from '../shared/types.js';
 
 export type AssembledContext = Readonly<{
   primary: NormalizedInboundMessage;
-  quoted: SourceMessage | { messageId: string; text: string } | null;
-  recent: readonly SourceMessage[];
+  quoted: SourceMessageContext | { messageId: string; text: string } | null;
+  recent: readonly SourceMessageContext[];
   sourceMessageIds: readonly string[];
 }>;
 

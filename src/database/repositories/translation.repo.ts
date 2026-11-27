@@ -7,6 +7,12 @@ type TranslationRow = {
   content: string; validation_status: TranslationInput['validationStatus'];
   validation_errors_json: string | null; created_at: string;
 };
+
+const TRANSLATION_COLUMNS = [
+  'id', 'announcement_id', 'language_code', 'content', 'validation_status',
+  'validation_errors_json', 'created_at'
+].join(', ');
+
 function map(row: TranslationRow): Translation {
   return {
     id: row.id, announcementId: row.announcement_id, languageCode: row.language_code,
@@ -36,14 +42,16 @@ export class TranslationRepository {
 
   find(announcementId: string, languageCode: TranslationInput['languageCode']): Translation | null {
     const row = this.client.prepare(
-      'SELECT * FROM translations WHERE announcement_id = ? AND language_code = ?'
+      `SELECT ${TRANSLATION_COLUMNS}
+       FROM translations WHERE announcement_id = ? AND language_code = ?`
     ).get(announcementId, languageCode) as TranslationRow | undefined;
     return row ? map(row) : null;
   }
 
   listForAnnouncement(announcementId: string): Translation[] {
     const rows = this.client.prepare(
-      'SELECT * FROM translations WHERE announcement_id = ? ORDER BY language_code'
+      `SELECT ${TRANSLATION_COLUMNS}
+       FROM translations WHERE announcement_id = ? ORDER BY language_code`
     ).all(announcementId) as TranslationRow[];
     return rows.map(map);
   }

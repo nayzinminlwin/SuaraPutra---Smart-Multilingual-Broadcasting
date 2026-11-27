@@ -21,7 +21,7 @@ import { ContextAssembler } from '../../src/ingestion/context-assembler.js';
 import { MediaStore } from '../../src/ingestion/media-store.js';
 import { MessageIngestor } from '../../src/ingestion/message-ingestor.js';
 import { normalizeUpsert } from '../../src/whatsapp/event-normalizer.js';
-import { sha256Hex } from '../../src/shared/crypto.js';
+import { deterministicId, sha256Hex } from '../../src/shared/crypto.js';
 import type { NormalizedInboundMessage } from '../../src/whatsapp/adapter.js';
 
 const sourceJid = '120000000001@g.us';
@@ -173,7 +173,7 @@ describe('Phase 3 ingestion pipeline', () => {
       quotedText: null, media: null, rawPayloadJson: '{}'
     };
     await ingestor.enqueue(message);
-    expect(sources.findRecent(sourceJid, 0, 10)[0]?.contentHash)
+    expect(sources.findById(deterministicId('source', message.chatJid, message.messageId))?.contentHash)
       .toBe(sha256Hex('A notice with spacing'));
   });
 
@@ -254,7 +254,9 @@ describe('Phase 3 ingestion pipeline', () => {
     expect(results.map(result => result.message.messageId)).toEqual([
       'fixture-07-text', 'fixture-07-caption', 'fixture-07-image'
     ]);
-    expect(sources.findRecent(sourceJid, 0, 10).map(source => source.messageId)).toEqual([
+    expect(['fixture-07-text', 'fixture-07-caption', 'fixture-07-image'].map(messageId =>
+      sources.findById(deterministicId('source', sourceJid, messageId))?.messageId
+    )).toEqual([
       'fixture-07-text', 'fixture-07-caption', 'fixture-07-image'
     ]);
     expect(results[2].announcementId).toBeDefined();

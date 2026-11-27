@@ -143,7 +143,8 @@ describe('Phase 1 SQLite persistence', () => {
       "SELECT version FROM _migrations ORDER BY version"
     ).all()).toEqual([
       { version: '001_initial_schema' },
-      { version: '002_delivery_attempts' }
+      { version: '002_delivery_attempts' },
+      { version: '003_remediation' }
     ]);
 
     const first = attempts.start({
@@ -196,7 +197,8 @@ describe('Phase 1 SQLite persistence', () => {
       "SELECT version FROM _migrations ORDER BY version"
     ).all()).toEqual([
       { version: '001_initial_schema' },
-      { version: '002_delivery_attempts' }
+      { version: '002_delivery_attempts' },
+      { version: '003_remediation' }
     ]);
   });
 

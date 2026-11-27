@@ -84,7 +84,7 @@ describe('Phase 6 end-to-end pipeline', () => {
 
     const retention = vi.spyOn(HealthMonitor.prototype, 'runRetention');
     await app.start();
-    expect(retention).toHaveBeenCalledTimes(1);
+    expect(retention).not.toHaveBeenCalled();
     for (let fixture = 1; fixture <= 11; fixture += 1) {
       const fixtureName = `${String(fixture).padStart(2, '0')}_`;
       const file = (await import('node:fs/promises')).readdir(join(process.cwd(), 'tests', 'fixtures', 'baileys-events'))

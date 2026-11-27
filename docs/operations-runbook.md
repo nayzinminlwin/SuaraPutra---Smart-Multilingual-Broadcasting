@@ -37,9 +37,20 @@ against WhatsApp delivery evidence before any manual reconciliation; they are
 never automatically resent. On startup and every recovery interval, expired
 `sending` leases become `uncertain`.
 
-The health snapshot exposes safe connection and queue-state counts. The
-retention task removes media older than `DATA_RETENTION_DAYS` and prunes
-unreferenced source noise.
+The health snapshot exposes safe connection and queue-state counts. Retention
+does not run during startup; it runs on the scheduled daily cycle. It removes
+old event logs and old `completed` / `ignored` announcements, cascading their
+translations and delivery history. Active, held, and `partial_failure`
+announcements are retained. Old media is removed only after no retained source,
+announcement, or delivery job refers to it.
+
+Before applying pending SQL migrations, the migrator creates a consistent SQLite
+snapshot beside the database as
+`<database filename>.backup-<timestamp>.sqlite` and logs its path. Keep these
+backups out of Git and monitor their disk usage. To restore, stop the service,
+preserve the current database for investigation, verify the selected backup,
+then restore it using the approved deployment procedure. Database backups do
+not include WhatsApp authentication state.
 
 ## 4. Google Cloud checks
 

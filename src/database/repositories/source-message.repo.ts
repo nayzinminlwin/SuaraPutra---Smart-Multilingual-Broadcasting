@@ -10,6 +10,17 @@ type SourceRow = {
   media_sha256_hex: string | null; raw_payload_json: string; ingestion_seq: number; ingested_at: string;
 };
 
+export type SourceMessageContext = Pick<SourceMessage, 'id' | 'textContent'>;
+
+type SourceContextRow = Pick<SourceRow, 'id' | 'text_content'>;
+
+const SOURCE_MESSAGE_COLUMNS = [
+  'id', 'chat_jid', 'message_id', 'sender_jid', 'sender_push_name', 'timestamp_ms',
+  'message_kind', 'text_content', 'content_hash', 'quoted_message_id', 'quoted_participant_jid',
+  'quoted_text', 'media_local_path', 'media_mime_type', 'media_sha256_hex', 'raw_payload_json',
+  'ingestion_seq', 'ingested_at'
+].join(', ');
+
 function map(row: SourceRow): SourceMessage {
   return {
     id: row.id,
@@ -38,7 +49,7 @@ export class SourceMessageRepository {
 
   insert(input: SourceMessageInput): SourceMessage {
     try {
-      const result = this.client.prepare(`
+      const row = this.client.prepare(`
         INSERT INTO source_messages
         (id, chat_jid, message_id, sender_jid, sender_push_name, timestamp_ms, message_kind,
          text_content, content_hash, quoted_message_id, quoted_participant_jid, quoted_text,
@@ -46,7 +57,8 @@ export class SourceMessageRepository {
         VALUES (@id, @chatJid, @messageId, @senderJid, @senderPushName, @timestampMs, @messageKind,
           @textContent, @contentHash, @quotedMessageId, @quotedParticipantJid, @quotedText,
           @mediaLocalPath, @mediaMimeType, @mediaSha256Hex, @rawPayloadJson)
-      `).run({
+        RETURNING ${SOURCE_MESSAGE_COLUMNS}
+      `).get({
         id: input.id, chatJid: input.chatJid, messageId: input.messageId, senderJid: input.senderJid,
         senderPushName: input.senderPushName ?? null, timestampMs: input.timestampMs, messageKind: input.messageKind,
         textContent: input.textContent ?? null, contentHash: input.contentHash,
@@ -54,8 +66,9 @@ export class SourceMessageRepository {
         quotedText: input.quotedText ?? null, mediaLocalPath: input.mediaLocalPath ?? null,
         mediaMimeType: input.mediaMimeType ?? null, mediaSha256Hex: input.mediaSha256Hex ?? null,
         rawPayloadJson: input.rawPayloadJson
-      });
-      return this.findById(input.id) ?? (() => { throw new Error('Inserted source message could not be read'); })();
+      }) as SourceRow | undefined;
+      if (!row) throw new Error('Inserted source message could not be read');
+      return map(row);
     } catch (error) {
       if (error instanceof Error && error.message.includes('UNIQUE constraint failed')) {
         throw new DuplicateRecordError('source message', `${input.chatJid}:${input.messageId}`);
@@ -71,7 +84,9 @@ export class SourceMessageRepository {
   }
 
   findById(id: string): SourceMessage | null {
-    const row = this.client.prepare('SELECT * FROM source_messages WHERE id = ?').get(id) as SourceRow | undefined;
+    const row = this.client.prepare(
+      `SELECT ${SOURCE_MESSAGE_COLUMNS} FROM source_messages WHERE id = ?`
+    ).get(id) as SourceRow | undefined;
     return row ? map(row) : null;
   }
 
@@ -81,21 +96,22 @@ export class SourceMessageRepository {
     limit: number,
     toTimestampMs = Number.MAX_SAFE_INTEGER,
     excludeMessageId?: string
-  ): SourceMessage[] {
+  ): SourceMessageContext[] {
     const rows = this.client.prepare(`
-      SELECT * FROM source_messages
+      SELECT id, text_content
+      FROM source_messages
       WHERE chat_jid = ? AND timestamp_ms >= ? AND timestamp_ms <= ?
         AND (? IS NULL OR message_id != ?)
       ORDER BY timestamp_ms ASC, ingestion_seq ASC LIMIT ?
-    `).all(chatJid, fromTimestampMs, toTimestampMs, excludeMessageId ?? null, excludeMessageId ?? null, limit) as SourceRow[];
-    return rows.map(map);
+    `).all(chatJid, fromTimestampMs, toTimestampMs, excludeMessageId ?? null, excludeMessageId ?? null, limit) as SourceContextRow[];
+    return rows.map(row => ({ id: row.id, textContent: row.text_content }));
   }
 
-  findQuoted(chatJid: string, messageId: string): SourceMessage | null {
+  findQuoted(chatJid: string, messageId: string): SourceMessageContext | null {
     const row = this.client.prepare(
-      'SELECT * FROM source_messages WHERE chat_jid = ? AND message_id = ?'
-    ).get(chatJid, messageId) as SourceRow | undefined;
-    return row ? map(row) : null;
+      'SELECT id, text_content FROM source_messages WHERE chat_jid = ? AND message_id = ?'
+    ).get(chatJid, messageId) as SourceContextRow | undefined;
+    return row ? { id: row.id, textContent: row.text_content } : null;
   }
 
   pruneBefore(ingestedAtIso: string): number {

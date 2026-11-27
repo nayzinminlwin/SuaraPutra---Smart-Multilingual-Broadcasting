@@ -5,10 +5,12 @@ import type { EnvConfig } from '../config/env.js';
 export class DatabaseClient {
   readonly database: Database.Database;
   private readonly logger;
+  private readonly instrumentStatements: boolean;
 
   constructor(databasePath: string, config?: Pick<EnvConfig, 'LOG_LEVEL' | 'NODE_ENV'>) {
     this.database = new Database(databasePath);
     this.logger = config ? createLogger(config) : null;
+    this.instrumentStatements = this.logger?.isLevelEnabled('debug') ?? false;
     this.database.pragma('journal_mode = WAL');
     this.database.pragma('synchronous = NORMAL');
     this.database.pragma('wal_autocheckpoint = 2000');
@@ -23,6 +25,7 @@ export class DatabaseClient {
 
   prepare(sql: string): Database.Statement {
     const statement = this.database.prepare(sql);
+    if (!this.instrumentStatements) return statement;
     return new Proxy(statement, {
       get: (target, property, receiver) => {
         const value = Reflect.get(target, property, receiver);

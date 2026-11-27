@@ -17,6 +17,11 @@ type DeliveryAttemptRow = {
   completed_at: string | null;
 };
 
+const DELIVERY_ATTEMPT_COLUMNS = [
+  'id', 'delivery_job_id', 'attempt_number', 'status', 'failure_kind', 'error_code',
+  'error_message', 'outgoing_message_id', 'started_at', 'completed_at'
+].join(', ');
+
 function map(row: DeliveryAttemptRow): DeliveryAttempt {
   return {
     id: row.id,
@@ -80,14 +85,15 @@ export class DeliveryAttemptRepository {
 
   findById(id: string): DeliveryAttempt | null {
     const row = this.client.prepare(
-      'SELECT * FROM delivery_attempts WHERE id = ?'
+      `SELECT ${DELIVERY_ATTEMPT_COLUMNS} FROM delivery_attempts WHERE id = ?`
     ).get(id) as DeliveryAttemptRow | undefined;
     return row ? map(row) : null;
   }
 
   listForJob(deliveryJobId: string): DeliveryAttempt[] {
     const rows = this.client.prepare(`
-      SELECT * FROM delivery_attempts
+      SELECT ${DELIVERY_ATTEMPT_COLUMNS}
+      FROM delivery_attempts
       WHERE delivery_job_id = ?
       ORDER BY attempt_number ASC
     `).all(deliveryJobId) as DeliveryAttemptRow[];

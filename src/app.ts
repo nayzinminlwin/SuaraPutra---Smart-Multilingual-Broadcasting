@@ -128,7 +128,6 @@ export class SuaraPutraApplication {
 
       await runtime.adapter.connect();
       runtime.recovery.start();
-      await this.runRetention();
       this.retentionTimer = setInterval(() => { void this.runRetention(); }, 24 * 60 * 60 * 1000);
       this.retentionTimer.unref?.();
       this.tracerCleanupTimer = setInterval(() => this.evictExpiredTracers(Date.now()), TRACER_SWEEP_INTERVAL_MS);
