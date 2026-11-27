@@ -22,6 +22,19 @@ export interface AiTokenUsageInput {
   usage: AiTokenCounts;
 }
 
+const SAFE_STRING_DETAIL_KEYS = new Set([
+  'workerId', 'attemptId', 'decision', 'errorCode', 'failureKind', 'outcome',
+  'status', 'from', 'to', 'resolution', 'outgoingMessageId'
+]);
+const SAFE_NUMBER_DETAIL_KEYS = new Set([
+  'announcementSeq', 'languageOrder', 'attemptNumber', 'maxAttempts', 'backoffMs',
+  'recoveredAttempts', 'deliveryJobs', 'recovered', 'attempt', 'score',
+  'validationRetries', 'errorCount', 'promptTokenCount', 'candidatesTokenCount',
+  'totalTokenCount', 'status'
+]);
+const SAFE_BOOLEAN_DETAIL_KEYS = new Set(['automaticRetry']);
+const SAFE_OBJECT_DETAIL_KEYS = new Set(['requestUsage', 'dailyUsage']);
+
 export class EventLogRepository {
   constructor(private readonly client: DatabaseClient) {}
 
@@ -32,7 +45,7 @@ export class EventLogRepository {
       VALUES (?, ?, ?, ?, ?)
     `).run(
       input.eventType, input.relatedEntityType ?? null, input.relatedEntityId ?? null,
-      input.level, JSON.stringify(input.details)
+      input.level, JSON.stringify(sanitizeEventDetails(input.details))
     );
     return Number(result.lastInsertRowid);
   }
@@ -65,6 +78,51 @@ export class EventLogRepository {
       });
     });
   }
+}
+
+function sanitizeEventDetails(details: Readonly<Record<string, unknown>>): Record<string, unknown> {
+  const safe: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(details)) {
+    const sanitized = sanitizeEventDetail(key, value);
+    if (sanitized !== undefined) safe[key] = sanitized;
+  }
+  return safe;
+}
+
+function sanitizeEventDetail(key: string, value: unknown): unknown | undefined {
+  if (SAFE_STRING_DETAIL_KEYS.has(key) && typeof value === 'string') {
+    if (key === 'attemptId') {
+      return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
+        ? value
+        : undefined;
+    }
+    if (key === 'workerId') {
+      return /^dispatcher-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
+        ? value
+        : undefined;
+    }
+    return /^[A-Za-z0-9._:-]{1,128}$/.test(value) ? value : undefined;
+  }
+  if (SAFE_NUMBER_DETAIL_KEYS.has(key)) {
+    return typeof value === 'number' && Number.isFinite(value) &&
+      Math.abs(value) <= Number.MAX_SAFE_INTEGER
+      ? value
+      : undefined;
+  }
+  if (SAFE_BOOLEAN_DETAIL_KEYS.has(key)) {
+    return typeof value === 'boolean' ? value : undefined;
+  }
+  if (
+    SAFE_OBJECT_DETAIL_KEYS.has(key) &&
+    isRecord(value)
+  ) {
+    return sanitizeEventDetails(value);
+  }
+  return undefined;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 interface DailyTokenCounts {

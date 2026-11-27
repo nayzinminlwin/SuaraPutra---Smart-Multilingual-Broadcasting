@@ -2,7 +2,7 @@
 
 **Review date:** 2026-11-27
 **Reviewed through:** `dev` R6 implementation review; commit hash recorded in the phase completion report
-**Document status:** Ongoing; R1–R6 recorded, with R7–R8 to be appended after their audits.
+**Document status:** Ongoing; R1–R6 recorded, with further phase audits to be appended after review.
 **Review type:** Consolidated implementation review from this development session; this is not an independent QA sign-off.
 
 ## Executive Summary
@@ -504,6 +504,7 @@ or a real adapter retry/replay path.
 ### Finding R6-D — Media size and queue limits do not bound memory use
 
 - **Severity:** High
+- **Disposition:** Accepted risk by the project owner.
 - **Finding:** Baileys downloads image bytes in `BaileysWhatsAppAdapter.handleUpsert()`
   before `normalizeUpsert()` enforces `MAX_MEDIA_BYTES`. The default limit is
   10 MiB, while `MAX_INGESTION_QUEUE_SIZE` defaults to 100 items. Each queued
@@ -516,15 +517,17 @@ or a real adapter retry/replay path.
 - **Impact:** A burst of large images can cause substantial resident-memory
   growth or process termination. The post-download size check does not protect
   memory or bandwidth from oversized media.
-- **Recommendation:** Enforce a safe media bound before or during download,
-  add a byte-weighted ingestion budget (or an equivalently strict bounded
-  media-spooling design), and release the queued item's buffer reference once
-  persistence no longer needs it. Add adapter-level oversized-media and
-  queued-media pressure tests.
+- **Acceptance:** The owner accepts the theoretical waiting-queue payload
+  capacity of about 1 GiB at defaults (100 items x 10 MiB), based on the
+  expected 5–10-message burst size. This is an operational expectation, not a
+  measured guarantee; the queue limit excludes the in-flight item and
+  adapter-side downloads. A source comment records this tradeoff.
 
 ### Finding R6-E — Backpressure and process failure can lose unpersisted input
 
 - **Severity:** High
+- **Disposition:** Restart-loss risk accepted subject to the Baileys replay
+  assumption; queue-full recovery remains provider-dependent.
 - **Finding:** Queue-full admission resolves with `{ accepted: false,
   reason: 'queue_full' }`, but `MessageIngestor.attach()` discards that result.
   The adapter therefore sees a fulfilled handler and has no retry/replay signal.
@@ -532,14 +535,16 @@ or a real adapter retry/replay path.
   `IngestionGatekeeper.evaluate()` persists them after dequeue; a process
   failure while they wait loses those queued items. The current startup path
   has no durable ingestion-queue recovery for them.
-- **Impact:** Queue saturation or a process restart during a backlog can lose
-  source events without creating a source-message or announcement record.
-  Logging the saturation warning does not provide a recovery mechanism.
-- **Recommendation:** Make admission durable before treating an event as
-  accepted, or provide a verified upstream replay/retry contract. Propagate
-  queue rejection to that mechanism and test saturation plus restart with
-  queued messages. The R6 rejection behavior is implemented as planned, but
-  the plan does not establish a safe loss/replay contract for this adapter.
+- **Impact and assumption:** The owner assumes Baileys replays missed offline
+  source messages through `messages.upsert` after reconnect, allowing a
+  restart-lost queued message to be ingested later; stable source-message
+  identity is expected to make replay idempotent. This behavior has not been
+  verified against a live session. A `queue_full` rejection while the socket
+  remains connected does not itself trigger reconnect or durable replay, so
+  its recovery remains dependent on provider behavior.
+- **Recommendation:** Verify offline replay for the deployed Baileys version
+  before relying on it operationally. Keep the queue-full limitation visible;
+  the replay assumption is not a local retry guarantee.
 
 ### Finding R6-F — Manual uncertain resolution is not reflected in attempt history
 
@@ -561,17 +566,19 @@ or a real adapter retry/replay path.
 ### Finding R6-G — Operator documentation contradicts the safe resolver contract
 
 - **Severity:** High (future integration hazard)
-- **Finding:** R6's resolver accepts only `sent` or `failed_permanent`, but
-  `docs/architecture.md` and
+- **Disposition:** Corrected in the architecture and admin-panel phase-plan
+  documents.
+- **Finding at audit time:** R6's resolver accepts only `sent` or
+  `failed_permanent`, but `docs/architecture.md` and
   `docs/admin_panel_architecture_phased_execution_plan.md` still describe
   resetting an `uncertain` job to `pending`.
 - **Impact:** A dashboard or CLI implemented from those documents could
   re-send a message that WhatsApp already accepted, violating the
   no-blind-retry invariant and creating duplicate broadcasts. No such
   operator action is implemented by this R6 code.
-- **Recommendation:** Correct both documents before implementing the
-  operator surface. Keep uncertain resolution restricted to verified
-  outcomes; do not make `uncertain -> pending` a retry action.
+- **Resolution:** Both operator-facing documents now restrict uncertain
+  resolution to a verified `sent` or `failed_permanent` outcome. An uncertain
+  job is never reset to `pending`.
 
 ### Finding R6-H — Missing media recovery is not resumable through the recovery API
 
@@ -610,43 +617,35 @@ or a real adapter retry/replay path.
 
 The earlier R6-A content-hash policy risk, R6-B media-hold status semantics,
 and R6-C missing operator surface remain open. The independent pass confirms
-the content-hash tradeoff and adds the recovery limitation in R6-H. Despite
-the passing synthetic suite and typecheck, R6 should not be treated as
-production-ready until the memory bound and message-loss/replay behavior
-(R6-D and R6-E) are resolved or explicitly accepted with a tested operational
-mitigation. R6-G should be corrected before dashboard/CLI work proceeds.
+the content-hash tradeoff and adds the recovery limitation in R6-H. The
+project owner has accepted the R6-D memory tradeoff and the R6-E restart-loss
+assumption described above. These dispositions do not establish
+an enforced memory cap or prove provider replay behavior. In particular,
+queue-full rejection while connected remains provider-dependent. R6-G is
+corrected in the operator-facing documentation.
 
 ### R6 findings mapped to upcoming phases
 
-The following mapping compares each open finding with the explicit R7 and R8
-tasks in the [remediation plan](./remediation-plan.md). A broad phase title or
-a potentially related test is not treated as a committed fix.
+The following mapping compares each finding with the current revised R7 tasks
+in the [remediation plan](./remediation-plan.md). A broad phase title or a
+potentially related test is not treated as a committed fix.
 
-| Finding | R7/R8 plan coverage | Disposition |
+| Finding | Current plan coverage | Disposition |
 |---|---|---|
-| **R6-A — Global content-hash deduplication** | Neither phase specifies changing the deduplication scope or policy. | **Not planned.** Decide whether identical content across source groups or separate legitimate notices may be suppressed. |
-| **R6-B — Media absence represented as `held_validation_failed`** | Neither phase adds a media-specific held state. R8's `MediaError` work classifies errors but does not define announcement lifecycle states. | **Not planned.** Keep as an explicit schema/status decision. |
-| **R6-C — No operator surface for uncertain resolution** | R8 adds visibility and requeue for `failed_permanent` jobs; it does not add an authenticated uncertain-resolution workflow. | **Not planned.** Do not treat the dead-letter queue task as resolving this finding. |
-| **R6-D — Media downloads and item-count queue do not bound memory** | R7 adds queue-depth metrics and burst-ingestion tests; R8 adds a delivery media-cache limit. Neither specifies a pre-download size check, ingress byte budget, or release of the in-flight queue buffer reference. | **Not planned.** The delivery cache limit does not fix ingress memory pressure. |
-| **R6-E — Queue saturation/restart can lose unpersisted input** | R7 adds `drainAndStop()`, recovery tests, and a shutdown/restart integration test. The task describes waiting for the current ingestion, but does not explicitly guarantee draining all pending entries, durable queue admission, or retry/replay on `queue_full`. | **Partially covered, not solved.** R7 should test pending-queue shutdown behavior, but durable admission or a verified replay contract remains unplanned. |
-| **R6-F — Resolution missing from delivery-attempt history** | R7 tests announcement reconciliation and orphaned-job recovery; R8's dead-letter work concerns permanently failed jobs. Neither specifies recording manual uncertain resolution or an outgoing ID. | **Not planned.** Add explicit resolution history and ID handling to a future authorized scope. |
-| **R6-G — Docs allow uncertain-to-pending reset** | R8 is titled “Polish & Documentation,” but its task list does not name this contradiction or require aligning the operator contract. | **Not explicitly planned.** Add this correction to the R8 checklist before relying on R8 to close it. |
-| **R6-H — Missing-media recovery is not resumable; other filesystem errors can block startup** | R7 adds recovery tests, including a shutdown/recovery/restart cycle. R8 adds a media error type. Neither specifies retrying a held announcement after media restoration or handling non-`ENOENT` errors without losing service availability. | **Partially covered by tests/error classification only.** The recovery lifecycle and startup policy remain unspecified. |
-| **R6-I — Queue depth is not a current health gauge** | R7 explicitly adds a periodic metrics collector that logs queue depth every 60 seconds. Its health-check task does not add ingestion depth to `HealthSnapshot`, and the Prometheus endpoint is optional. | **Partially planned.** The periodic metric is planned; a live health/API gauge matching the architecture contract is not guaranteed. |
+| **R6-A — Global content-hash deduplication** | The revised R7 checklist does not specify changing the deduplication scope or policy. | **Not planned.** Decide whether identical content across source groups or separate legitimate notices may be suppressed. |
+| **R6-B — Media absence represented as `held_validation_failed`** | The revised R7 checklist does not add a media-specific held state. | **Not planned.** Keep as an explicit schema/status decision. |
+| **R6-C — No operator surface for uncertain resolution** | R7 adds failed-job visibility/requeue, but does not add an authenticated uncertain-resolution workflow. | **Not planned.** Do not treat failed-job requeue as resolving this finding. |
+| **R6-D — Media downloads and item-count queue do not bound memory** | R7 does not add a pre-download size check, ingress byte budget, or release of the in-flight queue buffer reference. | **Accepted risk.** The delivery cache limit from the earlier plan is no longer in the revised R7 scope and would not fix ingress memory pressure. |
+| **R6-E — Queue saturation/restart can lose unpersisted input** | R7's bounded shutdown wait covers active ingestion, but does not specify durable queue admission or provider replay verification. | **Restart assumption accepted; queue-full recovery remains provider-dependent.** Verify Baileys replay and keep the connected queue-full limitation explicit. |
+| **R6-F — Resolution missing from delivery-attempt history** | R7 does not specify recording manual uncertain resolution or an outgoing ID. | **Not planned.** Add explicit resolution history and ID handling to a future authorized scope. |
+| **R6-G — Docs allow uncertain-to-pending reset** | The revised R7 checklist explicitly requires correcting both operator-facing documents; the correction has been made in this update. | **Planned in R7 and completed early.** Keep uncertain resolution restricted to verified outcomes. |
+| **R6-H — Missing-media recovery is not resumable; other filesystem errors can block startup** | R7 includes selected recovery-path tests but does not specify retrying held work after media restoration or handling non-`ENOENT` errors without losing service availability. | **Partially covered by tests only.** The recovery lifecycle and startup policy remain unspecified. |
+| **R6-I — Queue depth is not a current health gauge** | The revised R7 checklist does not include periodic metrics or a current queue-depth health field. | **Not planned.** Align the architecture health contract with implementation or explicitly add a queue-depth gauge to a future scope. |
 
 ### Recommendation before proceeding
 
-R7 is the next phase in the plan, but it does not implicitly remediate the
-high-severity R6-D and R6-E risks. For production readiness, prioritize a
-focused R6 follow-up before treating the system as safe to deploy: bound media
-memory before/during download and define how accepted/rejected inbound events
-survive saturation and restart. The latter requires an explicit decision
-between durable admission and a verified replay contract; neither is selected
-by the current plan. Then update the plan with the approved scope and tests.
-
-R7 may proceed as observability/testing work only if those R6 risks remain
-visible as blockers rather than being assumed covered by its metrics,
-shutdown, or recovery-test tasks. Before dashboard/CLI work, correct R6-G and
-provide a safe uncertain-resolution contract. R6-A, R6-B, R6-C, R6-F, and the
-uncovered portions of R6-H/R6-I also remain open after R8 unless their
-individual follow-up is added and verified.
+Proceed to the revised R7 phase. R6-D is an accepted resource tradeoff; R6-E's
+restart-loss assumption is documented, with Baileys replay verification and
+the connected queue-full limitation retained as operational caveats. R6-G is
+corrected. R6-A, R6-B, R6-C, R6-F, and the uncovered portions of R6-H/R6-I
+remain separate follow-ups and are not implicitly resolved by R7.

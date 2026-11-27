@@ -101,10 +101,10 @@ export type DeliveryJob = DeliveryJobInput & {
 export interface DeliveryAttemptInput {
   id: string;
   deliveryJobId: string;
-  attemptNumber: number;
 }
 
 export type DeliveryAttempt = DeliveryAttemptInput & {
+  attemptNumber: number;
   status: DeliveryAttemptStatus;
   failureKind: DeliveryAttemptFailureKind;
   errorCode: string | null;

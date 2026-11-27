@@ -286,4 +286,50 @@ describe('Phase 6 end-to-end pipeline', () => {
     expect(adapter.sendCompleted).toBe(true);
     expect(adapter.disconnectedAfterSend).toBe(true);
   });
+
+  it('E2E-07 keeps SQLite open until active ingestion completes during shutdown', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'suaraputra-e2e-07-'));
+    directories.push(directory);
+    let markModelStarted: (() => void) | undefined;
+    let releaseModel: (() => void) | undefined;
+    const modelStarted = new Promise<void>((resolve) => { markModelStarted = resolve; });
+    const modelRelease = new Promise<void>((resolve) => { releaseModel = resolve; });
+    const model = new MockModelProvider([async (request: ModelGenerateRequest) => {
+      markModelStarted?.();
+      await modelRelease;
+      return validResponse(request);
+    }]);
+    class TrackingAdapter extends MockWhatsAppAdapter {
+      disconnectCompleted = false;
+
+      override async disconnect(): Promise<void> {
+        await super.disconnect();
+        this.disconnectCompleted = true;
+      }
+    }
+    const adapter = new TrackingAdapter();
+    const app = createApplication({ config: config(directory), adapter, modelProvider: model, startDeliveryLoop: false });
+    applications.push(app);
+    await app.start();
+
+    const inbound = adapter.injectSyntheticUpsert(
+      textUpsert('shutdown-ingestion', 1, 'Shutdown ingestion https://upm.edu.my/notice')
+    );
+    await modelStarted;
+    let stopResolved = false;
+    const stopping = app.stop().then(() => { stopResolved = true; });
+    await Promise.resolve();
+
+    expect(stopResolved).toBe(false);
+    expect(adapter.disconnectCompleted).toBe(false);
+    expect(adapter.getConnectionStatus()).toBe('close');
+    expect(app.database.database.prepare(
+      "SELECT COUNT(*) AS count FROM source_messages WHERE message_id = 'shutdown-ingestion'"
+    ).get()).toEqual({ count: 1 });
+
+    releaseModel?.();
+    await Promise.all([inbound, stopping]);
+    expect(adapter.disconnectCompleted).toBe(true);
+    expect(app.database.database.open).toBe(false);
+  });
 });

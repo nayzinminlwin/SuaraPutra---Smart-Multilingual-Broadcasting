@@ -38,6 +38,7 @@ export class BaileysWhatsAppAdapter implements IWhatsAppAdapter {
   private readonly random: () => number;
   private readonly messageHandlers: InboundMessageHandler[] = [];
   private readonly connectionHandlers: ConnectionChangeHandler[] = [];
+  private readonly activeInboundTasks = new Set<Promise<void>>();
   private socket: WASocket | null = null;
   private status: ConnectionStatus = 'close';
   private reconnectAttempt = 0;
@@ -65,8 +66,9 @@ export class BaileysWhatsAppAdapter implements IWhatsAppAdapter {
     this.reconnecting = false;
     const socket = this.socket;
     this.socket = null;
-    if (socket) socket.end(undefined);
     this.setStatus('close');
+    if (socket) socket.end(undefined);
+    await Promise.all(this.activeInboundTasks);
   }
 
   getConnectionStatus(): ConnectionStatus { return this.status; }
@@ -131,12 +133,15 @@ export class BaileysWhatsAppAdapter implements IWhatsAppAdapter {
     this.socket = socket;
     socket.ev.on('creds.update', saveCreds);
     socket.ev.on('messages.upsert', (upsert) => {
-      if (this.status !== 'open') return;
-      void this.handleUpsert(socket, upsert).catch(error => {
+      if (this.stopped || this.status !== 'open') return;
+      const task = this.handleUpsert(socket, upsert).catch(error => {
         this.logger.error({
           errorCode: error instanceof Error ? error.name : 'WHATSAPP_UPSERT_ERROR'
         }, 'WhatsApp upsert handling failed');
+      }).finally(() => {
+        this.activeInboundTasks.delete(task);
       });
+      this.activeInboundTasks.add(task);
     });
     socket.ev.on('connection.update', (update) => {
       if (update.qr) qrcode.generate(update.qr, { small: true });
@@ -176,6 +181,7 @@ export class BaileysWhatsAppAdapter implements IWhatsAppAdapter {
   }
 
   private async handleConnectionUpdate(update: { connection?: 'open' | 'connecting' | 'close'; lastDisconnect?: { error?: Error } }): Promise<void> {
+    if (this.stopped) return;
     if (update.connection === 'open') {
       this.reconnectAttempt = 0;
       this.setStatus('open');

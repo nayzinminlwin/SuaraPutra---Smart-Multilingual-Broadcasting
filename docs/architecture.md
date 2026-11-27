@@ -357,8 +357,8 @@ When translating raw Baileys `messages.upsert` payloads into `NormalizedInboundM
      - `msg.message.extendedTextMessage?.text` is non-empty string $\rightarrow$ `kind = 'TEXT'`, `text = msg.message.extendedTextMessage.text.trim()`.
      - Extract `contextInfo` (`stanzaId`, `participant`, `quotedMessage`).
    - **Image Message (`imageMessage`):**
-     - Verify `msg.message.imageMessage.fileLength <= config.MAX_MEDIA_BYTES` (default $10\text{ MiB}$) before downloading to protect `e2-micro` RAM and monthly egress.
      - Download binary buffer using Baileys `downloadMediaMessage(msg, 'buffer', {})` (or read from fixture/simulation buffer in `MockWhatsAppAdapter`).
+     - Enforce `MAX_MEDIA_BYTES` (default $10\text{ MiB}$) against the downloaded buffer. The current check occurs after download; it does not cap the memory used while downloading.
      - Inspect `msg.message.imageMessage.caption`:
        - If `caption` exists and `caption.trim().length > 0` $\rightarrow$ `kind = 'IMAGE_CAPTION'`, `text = caption.trim()`.
        - If `caption` is undefined, null, or whitespace-only $\rightarrow$ `kind = 'IMAGE_ONLY'`, `text = null`.
@@ -412,6 +412,8 @@ To guarantee that fast passthrough messages (`IMAGE_ONLY`) and out-of-order even
       - Pending items are inserted into timestamp/arrival order using binary search on `(msg.timestampMs ASC, arrivalSeq ASC)` rather than sorting the full queue on each drain.
       - When the worker dequeues the next message, it closes `CP02_FIFO_WAIT` on the tracer. Message $N+1$ never begins routing or queueing until Message $N$ has completely finished AI processing and queued its 4 delivery jobs in SQLite.
       - `pendingQueue` is bounded by `MAX_INGESTION_QUEUE_SIZE` (default `100`; waiting items only, excluding the in-flight item). At capacity, the new message is rejected with a warning and queue-depth trace metadata; it is not persisted.
+      - **Accepted memory tradeoff:** at default limits, the waiting queue can theoretically retain about $1\text{ GiB}$ of media buffers ($100 \times 10\text{ MiB}$), excluding the in-flight message and adapter-side downloads. Typical bursts are expected to be much smaller; this is an accepted operational risk, not a hard process-memory cap.
+      - **Replay assumption:** messages still waiting in this in-memory queue can be lost if the process stops. The deployment assumes Baileys replays missed offline source messages through `messages.upsert` after reconnect and that `(chat_jid, message_id)` deduplication makes replays safe. This provider behavior is an assumption to verify against the deployed Baileys version; the application does not persist or request replay for a queue-full rejection, especially while the socket remains connected.
 2. **Five-Gate Filter (`CP03_GATE_CHECKS`):** Inside the sequential FIFO worker, each `NormalizedInboundMessage` passes through five gates (and the `source_messages` insert) wrapped inside `CP03_GATE_CHECKS`:
 
 | Gate | Check Performed | Action on Failure |
@@ -718,6 +720,7 @@ CREATE TABLE IF NOT EXISTS delivery_jobs (
   last_error_message TEXT,
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
   sent_at TEXT,
+  failed_permanently_at TEXT,
   updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
   UNIQUE (announcement_id, target_group_jid)
 );
@@ -772,6 +775,25 @@ CREATE TABLE IF NOT EXISTS delivery_attempts (
 The migration also creates indexes for lookup by delivery job and operational
 status/time queries. Attempt records must not contain raw provider payloads,
 credentials, message contents, or media bytes.
+
+`delivery_jobs.attempts` is the current retry-budget counter and may be reset
+when a `failed_permanent` job is explicitly requeued. In contrast,
+`delivery_attempts.attempt_number` is durable per-job history and is allocated
+as `MAX(attempt_number) + 1`; it must never be derived from the retry counter.
+Requeue preserves the attempt rows and is not an allowed resolution for an
+`uncertain` job.
+
+### 6.2.2 Permanent Delivery Failure and Requeue (`004_failed_delivery_requeue.sql`)
+
+The additive migration adds `delivery_jobs.failed_permanently_at` and
+backfills existing `failed_permanent` rows from `updated_at`. New permanent
+failures and verified uncertain-to-permanent resolutions set this timestamp.
+`listFailedJobs(limit)` is bounded to 1–100 rows and returns operational
+identifiers, language, attempt budget, safe error code, and timestamps; it
+does not return destination JIDs, message text, media paths, or free-form
+error messages. `requeue(jobId)` accepts only `failed_permanent`, resets the
+retry budget and current error state, and records the transition without
+deleting attempt history.
 
 ### 6.3 Transactional Persistence Boundaries & Destination-Aware FIFO Poll Query
 All multi-table state transitions **must** execute inside `db.transaction(() => { ... })()`:
@@ -869,7 +891,13 @@ On application startup (and every $60\text{ seconds}$ thereafter via `DeliveryRe
    - For text and image-caption sources, re-trigger `AiProcessor.process()` safely in chronological order.
    - For `IMAGE_ONLY`, verify the persisted media file exists before recreating passthrough jobs. If it is missing, keep the announcement held, create no jobs, and log a warning; do not silently drop it or queue an unusable payload.
 3. **Bounded Graceful Shutdown (`src/app.ts`):**
-   - Upon receiving `SIGINT` or `SIGTERM` (or `app.stop()`), the composition root stops claiming new jobs, awaits any active in-flight `dispatchNext()` Promise (up to `DELIVERY_SEND_TIMEOUT_MS`), stops `DeliveryRecoveryScheduler` and the daily retention timer, disconnects `IWhatsAppAdapter`, and checkpoints/closes the SQLite WAL database.
+   - Upon receiving `SIGINT` or `SIGTERM` (or `app.stop()`), stop dispatch polling/recovery and await the active send before disconnecting WhatsApp, so shutdown does not interrupt an ambiguous remote send.
+   - Adapter disconnect stops new intake and awaits active inbound upsert callbacks. Drain queued ingestion and any active retention task while SQLite remains open.
+   - Checkpoint and close SQLite only after all work drains successfully. On timeout, leave the database open; the process-level hard deadline exits with code `1`. Successful shutdown flushes logger output before exit code `0`.
+
+4. **Safe Operational Event Details (`src/database/repositories/event-log.repo.ts`):**
+   - Persist only allowlisted structured fields such as error codes, state transitions, counts, token totals, and bounded correlation IDs.
+   - Omit free-form error and validation messages, group JIDs, message content, and raw payloads from `details_json`. Truncating arbitrary strings is not a privacy control.
 
 ---
 
@@ -938,6 +966,7 @@ export type EnvConfig = z.infer<typeof EnvConfigSchema>;
    - `./private/whatsapp-auth/`, `./data/`, `simulation/outbox/`, and `.env` must be listed in `.gitignore`.
    - Directory permissions on Linux (`chmod 700 ./private/whatsapp-auth ./data`) restrict access exclusively to the service user.
    - Redact `AI_API_KEY`, session tokens, and pairing payloads in `pino` logger serializers.
+   - `event_logs.details_json` is sanitized at the repository boundary with an explicit field allowlist; keep untrusted message-derived strings and destination JIDs out of operational event details.
 3. **Scheduled Data Retention & Media Cleanup Job (`src/observability/health.ts`, `src/app.ts`):**
    - Executed on startup and scheduled every 24 hours in `src/app.ts`, purging cached image files in `./data/media/` and pruning `not_announcement` (`ignored`) rows in `source_messages` older than `DATA_RETENTION_DAYS` (default $14\text{ days}$) once all associated records are in terminal states.
 4. **No Evasion Policy:**
@@ -993,7 +1022,7 @@ To ensure Week 1 code requires zero refactoring when Week 2 begins:
 - All operational state (`source_messages`, `announcements`, `translations`, `delivery_jobs`, `delivery_attempts`, `event_logs`) resides in SQLite with indexed query patterns.
 - In Milestone 7, `src/web/server.ts` will mount a lightweight HTTP server (bound to `127.0.0.1:${WEB_ADMIN_PORT}` or authenticated tunnel) querying the existing repository layer to display:
   - Real-time `SystemHealthSnapshot` (including FIFO queue depth, RAM usage, and WhatsApp connection status).
-  - Delivery queue monitor with actions to inspect `uncertain` or `held_validation_failed` announcements and explicitly mark an `uncertain` job as `sent` or reset it to `pending`.
+  - Delivery queue monitor with actions to inspect `uncertain` or `held_validation_failed` announcements and resolve an `uncertain` job only to a verified `sent` or `failed_permanent` outcome. Never reset an uncertain job to `pending` because the remote send may already have succeeded.
   - Audit trail browser for `event_logs` and side-by-side view of source messages, their `1–10` evaluation score, and the generated `ms`, `en`, `zh-CN`, and `ta` translations.
 
 ---

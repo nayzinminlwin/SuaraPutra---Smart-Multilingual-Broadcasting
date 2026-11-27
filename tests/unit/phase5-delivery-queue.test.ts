@@ -402,21 +402,87 @@ describe('Phase 5 delivery queue and dispatcher', () => {
     expect(JSON.parse(event.details_json)).not.toHaveProperty('message');
   });
 
+  it('requeues permanent failures while preserving a monotonic attempt history', () => {
+    const harness = createHarness();
+    persist(harness, announcement('requeue-history', 'source-requeue-history', 1000));
+    const pendingJob = harness.client.database.prepare(`
+      SELECT id FROM delivery_jobs
+      WHERE announcement_id = 'requeue-history' AND language_code = 'en'
+    `).get() as { id: string };
+    expect(() => harness.queue.requeue(pendingJob.id)).toThrow('not failed_permanent');
+    expect(() => harness.queue.listFailedJobs(0)).toThrow(RangeError);
+
+    for (const expectedHistoryNumber of [1, 2, 3]) {
+      const job = harness.queue.claimNext(`requeue-worker-${expectedHistoryNumber}`);
+      if (!job) throw new Error('Expected the failed delivery job to be claimable');
+      const attempt = harness.attemptTracker.startAttempt(job.id);
+      expect(attempt.attemptNumber).toBe(expectedHistoryNumber);
+      harness.attemptTracker.markAttemptFailedAndJobFailure(
+        attempt.id,
+        job.id,
+        'failed_permanent',
+        'permanent',
+        'PERMANENT_SEND_FAILURE',
+        'Synthetic permanent failure'
+      );
+
+      const failedJobs = harness.queue.listFailedJobs(10);
+      expect(failedJobs).toHaveLength(1);
+      expect(failedJobs[0]).toMatchObject({
+        id: job.id,
+        attempts: 1,
+        lastErrorCode: 'PERMANENT_SEND_FAILURE',
+        failedPermanentlyAt: expect.stringMatching(/T/)
+      });
+      expect(failedJobs[0]).not.toHaveProperty('targetGroupJid');
+      expect(failedJobs[0]).not.toHaveProperty('lastErrorMessage');
+
+      if (expectedHistoryNumber < 3) {
+        expect(() => harness.queue.requeue('pending-job-does-not-exist')).toThrow('Delivery job not found');
+        expect(harness.queue.requeue(job.id)).toMatchObject({
+          id: job.id,
+          status: 'pending',
+          attempts: 0,
+          lastErrorCode: null,
+          lastErrorMessage: null
+        });
+        expect(harness.queue.listFailedJobs(10)).toHaveLength(0);
+        expect(harness.client.database.prepare(
+          "SELECT status FROM announcements WHERE id = 'requeue-history'"
+        ).get()).toEqual({ status: 'queued' });
+      }
+    }
+
+    expect(harness.client.database.prepare(`
+      SELECT attempt_number, status
+      FROM delivery_attempts
+      WHERE delivery_job_id = (SELECT id FROM delivery_jobs WHERE announcement_id = 'requeue-history' AND language_code = 'ms')
+      ORDER BY attempt_number
+    `).all()).toEqual([
+      { attempt_number: 1, status: 'failed' },
+      { attempt_number: 2, status: 'failed' },
+      { attempt_number: 3, status: 'failed' }
+    ]);
+  });
+
   it('holds ambiguous sends as uncertain and recovers expired leases as uncertain', async () => {
     const harness = createHarness({ faultModesByTarget: { [destinations.ms]: 'AMBIGUOUS_TIMEOUT' } });
     persist(harness, announcement('uncertain', 'source-uncertain', 1000));
     const dispatcher = createDispatcher(harness, { pacingMs: 0 });
     await dispatcher.dispatchOnce();
-    expect(harness.client.database.prepare("SELECT status FROM delivery_jobs WHERE language_code = 'ms'").get())
-      .toEqual({ status: 'uncertain' });
+    const uncertainJob = harness.client.database.prepare(`
+      SELECT id, status FROM delivery_jobs WHERE language_code = 'ms' LIMIT 1
+    `).get() as { id: string; status: string };
+    expect(uncertainJob.status).toBe('uncertain');
+    expect(() => harness.queue.requeue(uncertainJob.id)).toThrow('not failed_permanent');
     expect(await dispatcher.dispatchOnce()).toBe('sent');
 
     persist(harness, announcement('crashed', 'source-crashed', 2000));
     const crashedJobs = harness.client.database.prepare(
       "SELECT id FROM delivery_jobs WHERE announcement_id = 'crashed'"
     ).all() as Array<{ id: string }>;
-    for (const [index, job] of crashedJobs.entries()) {
-      harness.attemptTracker.startAttempt(job.id, index + 1);
+    for (const job of crashedJobs) {
+      harness.attemptTracker.startAttempt(job.id);
     }
     harness.client.database.prepare("UPDATE delivery_jobs SET status = 'sending', lease_expires_at = '2000-01-01T00:00:00.000Z' WHERE announcement_id = 'crashed'").run();
     expect(harness.queue.recoverOrphanedJobs()).toBe(4);

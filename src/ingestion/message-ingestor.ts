@@ -25,6 +25,8 @@ export class MessageIngestor {
   }> = [];
   private arrivalSeq = 0;
   private isProcessing = false;
+  private shuttingDown = false;
+  private readonly drainWaiters = new Set<() => void>();
   private readonly maxIngestionQueueSize: number;
   private readonly gatekeeper: IngestionGatekeeper;
   private readonly pipeline: AnnouncementPipeline;
@@ -47,7 +49,40 @@ export class MessageIngestor {
     adapter.onMessage(message => this.enqueue(message).then(() => undefined));
   }
 
+  async drainAndStop(timeoutMs: number): Promise<boolean> {
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
+      throw new RangeError('Ingestion drain timeout must be a non-negative finite number');
+    }
+    this.shuttingDown = true;
+    if (!this.isProcessing && this.pendingQueue.length === 0) return true;
+
+    let resolveDrained: (() => void) | undefined;
+    const drained = new Promise<void>((resolve) => {
+      resolveDrained = resolve;
+      this.drainWaiters.add(resolve);
+    });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        drained.then(() => true),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), timeoutMs);
+        })
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (resolveDrained) this.drainWaiters.delete(resolveDrained);
+    }
+  }
+
   enqueue(message: NormalizedInboundMessage): Promise<IngestionResult> {
+    if (this.shuttingDown) {
+      return Promise.resolve({
+        accepted: false,
+        reason: 'shutting_down',
+        message: releaseMediaBuffer(message)
+      });
+    }
     const tracer = message.tracer ?? new PipelineTracer({
       messageId: message.messageId,
       waSourceSentTimestampMs: message.timestampMs
@@ -118,7 +153,12 @@ export class MessageIngestor {
       }
     } finally {
       this.isProcessing = false;
-      if (this.pendingQueue.length > 0) void this.drainQueue();
+      if (this.pendingQueue.length > 0) {
+        void this.drainQueue();
+      } else {
+        for (const resolve of this.drainWaiters) resolve();
+        this.drainWaiters.clear();
+      }
     }
   }
 

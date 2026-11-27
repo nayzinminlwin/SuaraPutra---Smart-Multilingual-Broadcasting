@@ -40,6 +40,8 @@ export const EnvConfigSchema = z.object({
   // Keep ingestion serial until ordering, deduplication, and recovery are safe under parallel processing.
   // Raise this only after those concurrency guarantees have dedicated regression coverage.
   MAX_CONCURRENT_INGESTIONS: z.coerce.number().int().min(1).max(1).default(1),
+  // Accepted tradeoff: defaults allow about 1 GiB of media buffers in the waiting queue
+  // (100 items x 10 MiB each); this excludes the in-flight item and adapter-side downloads.
   MAX_INGESTION_QUEUE_SIZE: z.coerce.number().int().min(1).max(10000).default(100),
   CONTENT_DEDUP_WINDOW_SECONDS: z.coerce.number().int().min(0).max(3600).default(60),
   MAX_MEDIA_BYTES: z.coerce.number().int().min(1048576).default(10485760),

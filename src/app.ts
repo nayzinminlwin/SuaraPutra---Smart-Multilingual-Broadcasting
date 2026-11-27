@@ -48,6 +48,8 @@ export interface ApplicationDependencies {
 
 const TRACER_MAX_AGE_MS = 5 * 60 * 1000;
 const TRACER_SWEEP_INTERVAL_MS = 60 * 1000;
+const SHUTDOWN_TIMEOUT_MS = 29_000;
+const SHUTDOWN_FORCE_EXIT_MS = 30_000;
 
 export interface ApplicationOptions {
   config?: EnvConfig;
@@ -80,6 +82,8 @@ export class SuaraPutraApplication {
   private readonly tracers = new Map<string, TracerEntry>();
   private started = false;
   private startupFailed = false;
+  private stopPromise: Promise<void> | null = null;
+  private activeRetentionPromise: Promise<void> | null = null;
 
   constructor(options: ApplicationOptions = {}) {
     this.options = options;
@@ -128,7 +132,7 @@ export class SuaraPutraApplication {
 
       await runtime.adapter.connect();
       runtime.recovery.start();
-      this.retentionTimer = setInterval(() => { void this.runRetention(); }, 24 * 60 * 60 * 1000);
+      this.retentionTimer = setInterval(() => { void this.runRetentionAndTrack(); }, 24 * 60 * 60 * 1000);
       this.retentionTimer.unref?.();
       this.tracerCleanupTimer = setInterval(() => this.evictExpiredTracers(Date.now()), TRACER_SWEEP_INTERVAL_MS);
       this.tracerCleanupTimer.unref?.();
@@ -159,16 +163,30 @@ export class SuaraPutraApplication {
   }
 
   async stop(): Promise<void> {
+    if (this.stopPromise) return this.stopPromise;
     if (!this.started) return;
     this.started = false;
     const runtime = this.requireRuntime();
+    this.stopPromise = this.stopRuntime(runtime);
+    return this.stopPromise;
+  }
+
+  private async stopRuntime(runtime: ApplicationRuntime): Promise<void> {
+    const deadline = Date.now() + SHUTDOWN_TIMEOUT_MS;
     this.clearTimers();
-    const drained = await runtime.dispatcher.stopAndDrain(this.config.DELIVERY_SEND_TIMEOUT_MS);
-    if (!drained) runtime.logger.warn({ timeoutMs: this.config.DELIVERY_SEND_TIMEOUT_MS }, 'Active dispatch did not drain before shutdown');
     runtime.recovery.stop();
-    await runtime.adapter.disconnect();
+    const dispatcherDrain = runtime.dispatcher.stopAndDrain(remainingMs(deadline));
+    if (!(await dispatcherDrain)) throw new Error('Delivery dispatch did not drain before the shutdown deadline');
+    await withTimeout(runtime.adapter.disconnect(), remainingMs(deadline), 'WhatsApp adapter disconnect');
+    const ingestionDrained = await runtime.ingestor.drainAndStop(remainingMs(deadline));
+    if (!ingestionDrained) throw new Error('Ingestion did not drain before the shutdown deadline');
+    const retentionDrain = this.activeRetentionPromise;
+    if (retentionDrain) {
+      await withTimeout(retentionDrain, remainingMs(deadline), 'Data retention task');
+    }
     runtime.database.database.pragma('wal_checkpoint(TRUNCATE)');
     runtime.database.close();
+    await flushLogger(runtime.logger);
   }
 
   getPipelineTracer(announcementId: string): PipelineTracer | undefined {
@@ -183,6 +201,17 @@ export class SuaraPutraApplication {
       this.requireRuntime().logger.error({
         errorCode: error instanceof Error ? error.name : 'DATA_RETENTION_ERROR'
       }, 'DATA_RETENTION_FAILED');
+    }
+  }
+
+  private async runRetentionAndTrack(): Promise<void> {
+    if (this.activeRetentionPromise) return this.activeRetentionPromise;
+    const operation = this.runRetention();
+    this.activeRetentionPromise = operation;
+    try {
+      await operation;
+    } finally {
+      if (this.activeRetentionPromise === operation) this.activeRetentionPromise = null;
     }
   }
 
@@ -333,13 +362,31 @@ export function createApplication(options: ApplicationOptions = {}): SuaraPutraA
 
 async function main(): Promise<void> {
   const application = createApplication();
-  const shutdown = async (signal: string) => {
+  const startup = application.start();
+  let shutdownPromise: Promise<void> | null = null;
+  const shutdown = (signal: string): void => {
+    if (shutdownPromise) return;
     console.log(`[APP] ${signal} received; shutting down`);
-    await application.stop();
+    const forceExitTimer = setTimeout(() => {
+      console.error('[APP] Shutdown deadline exceeded');
+      process.exit(1);
+    }, SHUTDOWN_FORCE_EXIT_MS);
+    shutdownPromise = (async () => {
+      await startup;
+      await application.stop();
+      clearTimeout(forceExitTimer);
+      process.exit(0);
+    })().catch((error: unknown) => {
+      console.error('[APP] Shutdown failed', {
+        errorCode: error instanceof Error ? error.name : 'SHUTDOWN_ERROR'
+      });
+      clearTimeout(forceExitTimer);
+      process.exit(1);
+    });
   };
-  process.once('SIGINT', () => { void shutdown('SIGINT'); });
-  process.once('SIGTERM', () => { void shutdown('SIGTERM'); });
-  await application.start();
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  await startup;
 }
 
 const isDirectRun = process.argv[1]
@@ -347,5 +394,34 @@ const isDirectRun = process.argv[1]
   : false;
 
 if (isDirectRun) {
-  void main();
+  void main().catch((error: unknown) => {
+    console.error('[APP] Startup failed', {
+      errorCode: error instanceof Error ? error.name : 'STARTUP_ERROR'
+    });
+    process.exit(1);
+  });
+}
+
+function remainingMs(deadline: number): number {
+  return Math.max(0, deadline - Date.now());
+}
+
+async function withTimeout<T>(operation: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      operation,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} did not complete before the shutdown deadline`)), timeoutMs);
+      })
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function flushLogger(logger: ReturnType<typeof createLogger>): Promise<void> {
+  return new Promise((resolve, reject) => {
+    logger.flush((error) => error ? reject(error) : resolve());
+  });
 }

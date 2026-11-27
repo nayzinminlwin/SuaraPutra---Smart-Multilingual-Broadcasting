@@ -139,7 +139,7 @@ export class AiProcessor {
         id: input.id,
         retry: validationAttempts,
         maxRetries: this.maxValidationRetries,
-        errors: validation.errors
+        errorCount: validation.errors.length
       });
       const retryPrompt = buildTranslationPrompt({
         ...input,
@@ -162,8 +162,12 @@ export class AiProcessor {
         this.assertResponseContract(input, regeneratedResponse, true);
       } catch (error) {
         const contractErrors = [safeErrorName(error)];
-        console.error('[ERROR] [CP05_AI_PROCESS:FAILED]', { id: input.id, errors: contractErrors });
-        this.markHeld(input, contractErrors);
+        console.error('[ERROR] [CP05_AI_PROCESS:FAILED]', {
+          id: input.id,
+          errorCode: contractErrors[0],
+          errorCount: contractErrors.length
+        });
+        this.markHeld(input, contractErrors.length, contractErrors[0]);
         return {
           response: regeneratedResponse,
           status: 'held_validation_failed',
@@ -191,8 +195,11 @@ export class AiProcessor {
       };
     }
 
-    console.error('[ERROR] [CP05_AI_PROCESS:FAILED]', { id: input.id, errors: validation.errors });
-    this.markHeld(input, validation.errors);
+    console.error('[ERROR] [CP05_AI_PROCESS:FAILED]', {
+      id: input.id,
+      errorCount: validation.errors.length
+    });
+    this.markHeld(input, validation.errors.length);
     return {
       response,
       status: 'held_validation_failed',
@@ -369,13 +376,22 @@ export class AiProcessor {
     });
   }
 
-  private markHeld(input: AiProcessInput, errors: readonly string[]): void {
+  private markHeld(
+    input: AiProcessInput,
+    errorCount: number,
+    errorCode?: string,
+    status?: number
+  ): void {
     this.options.eventLogs?.append({
       eventType: 'AI_PROCESS_FAILED',
       relatedEntityType: input.announcementId ? 'announcement' : 'source_message',
       relatedEntityId: input.announcementId ?? input.id,
       level: 'ERROR',
-      details: { errors }
+      details: {
+        errorCount,
+        ...(errorCode === undefined ? {} : { errorCode }),
+        ...(status === undefined ? {} : { status })
+      }
     });
   }
 
@@ -387,7 +403,7 @@ export class AiProcessor {
       errorCode,
       status
     });
-    this.markHeld(input, [status === undefined ? errorCode : `${errorCode} (HTTP ${status})`]);
+    this.markHeld(input, 1, errorCode, status);
   }
 }
 

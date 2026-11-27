@@ -45,13 +45,15 @@ export class DeliveryAttemptRepository {
       this.client.prepare(`
         INSERT INTO delivery_attempts
           (id, delivery_job_id, attempt_number, status)
-        VALUES (?, ?, ?, 'started')
-      `).run(input.id, input.deliveryJobId, input.attemptNumber);
+        SELECT ?, ?, COALESCE(MAX(attempt_number), 0) + 1, 'started'
+        FROM delivery_attempts
+        WHERE delivery_job_id = ?
+      `).run(input.id, input.deliveryJobId, input.deliveryJobId);
     } catch (error) {
       if (error instanceof Error && error.message.includes('UNIQUE constraint failed')) {
         throw new DuplicateRecordError(
           'delivery attempt',
-          `${input.deliveryJobId}:${input.attemptNumber}`
+          input.id
         );
       }
       throw error;

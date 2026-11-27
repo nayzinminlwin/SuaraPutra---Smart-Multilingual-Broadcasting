@@ -82,7 +82,7 @@ export class DeliveryDispatcher {
     let sendAcknowledged = false;
     let outgoingMessageId: string | null = null;
     try {
-      attempt = this.options.attemptTracker.startAttempt(job.id, job.attempts);
+      attempt = this.options.attemptTracker.startAttempt(job.id);
       tracer?.startCheckpoint('CP08_MSG_RECONSTRUCT');
       const reconstructed = await this.reconstruct(job);
       const payload = reconstructed.payload;

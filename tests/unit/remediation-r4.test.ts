@@ -204,7 +204,7 @@ describe('remediation R4 database integrity', () => {
       payloadType: 'TEXT',
       idempotencyKey: 'completed-idempotency'
     });
-    attempts.start({ id: 'completed-attempt', deliveryJobId: completedJob.id, attemptNumber: 1 });
+    attempts.start({ id: 'completed-attempt', deliveryJobId: completedJob.id });
     client.prepare('UPDATE announcements SET created_at = ? WHERE id = ?')
       .run('2000-01-01T00:00:00.000Z', completed.id);
     client.prepare('UPDATE source_messages SET ingested_at = ? WHERE id = ?')

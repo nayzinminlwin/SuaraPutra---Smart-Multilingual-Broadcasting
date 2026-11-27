@@ -3,7 +3,10 @@ import type { AnnouncementReadyPayload } from '../shared/announcement-ready.js';
 import type { DeliveryJob, DeliveryStatus } from '../shared/types.js';
 import type { DatabaseClient } from '../database/client.js';
 import { AnnouncementRepository } from '../database/repositories/announcement.repo.js';
-import { DeliveryJobRepository } from '../database/repositories/delivery-job.repo.js';
+import {
+  DeliveryJobRepository,
+  type FailedDeliveryJobSummary
+} from '../database/repositories/delivery-job.repo.js';
 import { TranslationRepository } from '../database/repositories/translation.repo.js';
 import { MessageRouter } from '../routing/message-router.js';
 import type { DeliveryAttemptTracker } from './attempt-tracker.js';
@@ -85,6 +88,25 @@ export class DeliveryQueue {
     const job = this.jobs.claimNext(workerId, leaseSeconds);
     if (job) this.services.eventLogger.logJobClaimed(job, workerId);
     return job;
+  }
+
+  listFailedJobs(limit: number): FailedDeliveryJobSummary[] {
+    return this.jobs.listFailedJobs(limit);
+  }
+
+  requeue(jobId: string): DeliveryJob {
+    return this.database.transaction(() => {
+      const job = this.jobs.requeue(jobId);
+      this.announcements.updateStatus(job.announcementId, 'queued');
+      this.services.eventLogger.logJobStateChanged(
+        jobId,
+        'failed_permanent',
+        'pending',
+        'WARN',
+        { resolution: 'manual_requeue' }
+      );
+      return job;
+    });
   }
 
   markSent(jobId: string, outgoingMessageId: string): void {

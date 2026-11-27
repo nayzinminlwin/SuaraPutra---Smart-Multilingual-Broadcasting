@@ -15,16 +15,12 @@ export class DeliveryAttemptTracker {
     private readonly reconciler: AnnouncementReconciler
   ) {}
 
-  startAttempt(
-    jobId: string,
-    attemptNumber: number
-  ): { id: string; deliveryJobId: string; attemptNumber: number } {
+  startAttempt(jobId: string): { id: string; deliveryJobId: string; attemptNumber: number } {
     const attempt = this.attempts.start({
       id: randomUUID(),
-      deliveryJobId: jobId,
-      attemptNumber
+      deliveryJobId: jobId
     });
-    this.events.logAttemptStarted(jobId, attempt.id, attemptNumber);
+    this.events.logAttemptStarted(jobId, attempt.id, attempt.attemptNumber);
     return { id: attempt.id, deliveryJobId: attempt.deliveryJobId, attemptNumber: attempt.attemptNumber };
   }
 

@@ -567,16 +567,17 @@ npm run typecheck
    - Replace all application `console.*` calls with the appropriate Pino logger methods.
    - Preserve useful trace context as structured fields, including `traceId` where available.
    - Verify with a repository search; do not add an ESLint rule.
-   - In event logs, truncate persisted error messages to 200 characters; do not add a general-purpose PII masking framework.
+   - At the event-log repository boundary, persist only allowlisted operational fields. Omit free-form error/validation text, group JIDs, and raw payloads; retain safe error codes, statuses, counts, token metrics, and correlation IDs. Do not treat truncation as a substitute for safe event details.
 
 2. **Drain ingestion during graceful shutdown (`src/ingestion/message-ingestor.ts`, `src/app.ts`):**
-   - Add `drainAndStop()` to reject newly arriving messages and wait for the in-progress ingestion to finish, with a bounded timeout.
-   - Await it in `stop()` before disconnecting the WhatsApp adapter and closing dependent resources.
+   - Add `drainAndStop()` to reject newly arriving messages and wait for queued/in-progress ingestion, with a bounded timeout.
+   - Stop new dispatch claims and drain the active send before disconnecting WhatsApp. Adapter disconnect stops new transport intake and waits for active inbound callbacks; then drain ingestion and any active retention task.
+   - Keep SQLite open until all drains complete. If a drain times out, do not checkpoint or close the database while work may still use it.
 
 3. **Exit after shutdown (`src/app.ts`):**
-   - Call `process.exit(0)` after successful shutdown.
-   - If shutdown has not completed within 30 seconds, force exit with `process.exit(1)`.
-   - Ensure the normal shutdown path flushes pending logger output before exiting.
+   - Share one shutdown promise across repeated `SIGINT`/`SIGTERM` signals.
+   - Flush pending logger output and call `process.exit(0)` after successful shutdown.
+   - Enforce a 30-second hard process deadline with `process.exit(1)`; leave time for bounded drains and cleanup to report failure first.
 
 4. **Deduplicate `LANGUAGE_ORDER` (`src/config/languages.ts`):**
    - Define `LANGUAGE_ORDER` once and import it in `src/routing/message-router.ts` and `src/ingestion/message-ingestor.ts`.
@@ -589,8 +590,9 @@ npm run typecheck
 
 7. **Add a minimal dead-letter workflow (`src/database/`, `src/delivery/`):**
    - Add `failed_permanently_at` to `delivery_jobs` through an additive migration.
-   - Add `listFailedJobs(limit: number)` for operator visibility and `requeue(jobId: string)` for `failed_permanent` jobs.
-   - Requeue by resetting the job to `pending` with `attempts = 0`; preserve historical attempt records.
+   - Add bounded `listFailedJobs(limit: number)` for operator visibility, returning a safe summary without message content, error text, or destination JIDs.
+   - Add `requeue(jobId: string)` only for `failed_permanent` jobs. Reset the retry-budget counter and state while preserving all historical attempt records.
+   - Allocate `delivery_attempts.attempt_number` monotonically per job, independently of `delivery_jobs.attempts`, so repeated requeue cycles cannot collide with prior history.
 
 8. **Merge `assertResponseContract` checks (`src/ai/ai-processor.ts`):**
    - Replace the overlapping score/translation checks with one coherent guard.
@@ -611,13 +613,13 @@ npm run typecheck
 #### R7.2 Deliverables Checklist
 
 - [ ] All application `console.*` calls are replaced with Pino; no ESLint `no-console` rule is required.
-- [ ] Persisted event-log error messages are truncated to 200 characters without a general-purpose PII masking framework.
-- [ ] `stop()` awaits `ingestor.drainAndStop()` before disconnecting.
+- [ ] Event-log details use an allowlist; raw validation/error text, group JIDs, and payloads are not persisted.
+- [ ] Shutdown stops dispatch, drains active sends, disconnects and drains inbound adapter callbacks, drains ingestion, then closes SQLite only after all work completes.
 - [ ] Successful shutdown exits with code 0; shutdown exceeding 30 seconds is forced with exit code 1.
 - [ ] `LANGUAGE_ORDER` has one definition in `src/config/languages.ts`.
 - [ ] Empty image captions are treated as `null`.
 - [ ] WhatsApp reconnection stops after 100 attempts.
-- [ ] Additive migration and `listFailedJobs()` / `requeue()` support `failed_permanent` jobs without deleting attempt history.
+- [ ] Additive migration and `listFailedJobs()` / `requeue()` support only `failed_permanent` jobs without exposing message content or deleting attempt history; attempt sequence remains monotonic across retry-budget resets.
 - [ ] `assertResponseContract` has one coherent guard.
 - [ ] Documentation comments, fake `.env.example` values, and the R6-G operator-contract correction are completed.
 - [ ] Focused critical-path tests cover `recoverInterrupted()`, `reconcileAnnouncementStatus()`, and `recoverOrphanedJobs()`.
@@ -633,18 +635,18 @@ rg "console\." src
 ```
 
 - Confirm the logger search returns no application `console.*` calls.
-- Verify shutdown drains the active ingestion before disconnecting, exits successfully afterward, and enforces the 30-second forced-exit path.
-- Verify the additive migration applies without altering existing job or attempt data, and requeue is limited to `failed_permanent` jobs.
+- Verify shutdown drains active sends and inbound ingestion before closing SQLite, exits successfully afterward, and enforces the 30-second forced-exit path without closing the database on timeout.
+- Verify the additive migration preserves existing jobs and attempt rows, failed-job summaries omit sensitive fields, and requeue is limited to `failed_permanent` jobs while attempt history remains monotonic.
 - Verify reconnect attempts stop at 100 and empty captions are delivered as null.
-- Verify persisted event-log error text is truncated to 200 characters.
+- Verify event-log details preserve approved diagnostics while omitting untrusted content, free-form error text, and destination JIDs.
 - Verify the selected recovery tests exercise each listed critical path.
 - Confirm both operator-facing documents describe only verified outcomes for uncertain deliveries.
 
 #### R7.4 Risk Notes
 
 - **Low risk** -- changes are focused and additive.
-- **Shutdown timeout** -- ensure the timeout cannot trigger after successful shutdown and that normal shutdown logging is flushed.
-- **Dead-letter requeue** -- reset the retry budget while retaining prior attempt history.
+- **Shutdown timeout** -- ensure a timeout cannot close SQLite while a callback may still use it, cannot fire after successful shutdown, and normal logger output is flushed.
+- **Dead-letter requeue** -- reset only the retry budget while retaining prior attempt history with a sequence independent of that budget.
 - **Dependency:** Requires R3 (decomposition) for clean logger injection and R4's additive migration conventions where applicable.
 
 ---

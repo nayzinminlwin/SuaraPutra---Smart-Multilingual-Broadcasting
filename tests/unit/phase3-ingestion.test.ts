@@ -20,6 +20,7 @@ import type { ModelGenerateRequest } from '../../src/ai/model-provider.js';
 import { ContextAssembler } from '../../src/ingestion/context-assembler.js';
 import { MediaStore } from '../../src/ingestion/media-store.js';
 import { MessageIngestor } from '../../src/ingestion/message-ingestor.js';
+import { IngestionGatekeeper } from '../../src/ingestion/gatekeeper.js';
 import { normalizeUpsert } from '../../src/whatsapp/event-normalizer.js';
 import { deterministicId, sha256Hex } from '../../src/shared/crypto.js';
 import type { NormalizedInboundMessage } from '../../src/whatsapp/adapter.js';
@@ -73,27 +74,30 @@ describe('Phase 3 ingestion pipeline', () => {
       destinationGroups,
       { eventLogger, attemptTracker }
     );
+    const ingestionOptions = {
+      sourceGroupJids,
+      botJid: botJidProvider ? undefined : '60100000000@s.whatsapp.net',
+      botJidProvider,
+      contextMaxMessages: 5,
+      contextWindowSeconds: 300,
+      mediaStore: new MediaStore(join(directory, 'media'), 1024 * 1024),
+      sources,
+      announcements,
+      database: client,
+      aiProcessor,
+      onAnnouncementReady: (announcement: Parameters<typeof queue.persistAnnouncement>[0]) => {
+        queue.persistAnnouncement(announcement);
+      },
+      maxIngestionQueueSize
+    };
+    const gatekeeper = new IngestionGatekeeper(ingestionOptions);
     return {
       directory,
       client,
       sources,
       announcements,
-      ingestor: new MessageIngestor({
-        sourceGroupJids,
-        botJid: botJidProvider ? undefined : '60100000000@s.whatsapp.net',
-        botJidProvider,
-        contextMaxMessages: 5,
-        contextWindowSeconds: 300,
-        mediaStore: new MediaStore(join(directory, 'media'), 1024 * 1024),
-        sources,
-        announcements,
-        database: client,
-        aiProcessor,
-        onAnnouncementReady: (announcement) => {
-          queue.persistAnnouncement(announcement);
-        },
-        maxIngestionQueueSize
-      })
+      gatekeeper,
+      ingestor: new MessageIngestor({ ...ingestionOptions, gatekeeper })
     };
   }
 
@@ -350,6 +354,27 @@ describe('Phase 3 ingestion pipeline', () => {
       maxQueueSize: 2
     });
     warning.mockRestore();
+  });
+
+  it('stops admission and reports a timeout while active ingestion remains drainable', async () => {
+    const { ingestor, gatekeeper } = createIngestor();
+    let releaseGate: (() => void) | undefined;
+    const gateRelease = new Promise<void>((resolve) => { releaseGate = resolve; });
+    vi.spyOn(gatekeeper, 'evaluate').mockImplementation(async () => {
+      await gateRelease;
+      return { accepted: false, reason: 'unsupported' };
+    });
+
+    const active = ingestor.enqueue(textMessage('shutdown-active'));
+    expect(await ingestor.drainAndStop(1)).toBe(false);
+    await expect(ingestor.enqueue(textMessage('shutdown-rejected'))).resolves.toMatchObject({
+      accepted: false,
+      reason: 'shutting_down'
+    });
+
+    releaseGate?.();
+    await expect(active).resolves.toMatchObject({ accepted: false, reason: 'unsupported' });
+    expect(await ingestor.drainAndStop(100)).toBe(true);
   });
 
   it('rejects repeated content within the configured deduplication window', async () => {

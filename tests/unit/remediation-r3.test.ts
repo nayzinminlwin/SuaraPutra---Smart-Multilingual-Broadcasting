@@ -208,7 +208,7 @@ describe('remediation R3 extracted components', () => {
     persist(harness, 'tracked-attempt');
     const job = harness.jobs.claimNext('attempt-worker');
     if (!job) throw new Error('Expected a delivery job to be claimable');
-    const attempt = harness.attemptTracker.startAttempt(job.id, job.attempts);
+    const attempt = harness.attemptTracker.startAttempt(job.id);
 
     harness.attemptTracker.markAttemptFailedAndJobFailure(
       attempt.id,

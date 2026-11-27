@@ -16,7 +16,7 @@ import type { StoredMedia } from './media-store.js';
 
 export type IngestionResult = Readonly<{
   accepted: boolean;
-  reason?: 'out_of_scope' | 'self_echo' | 'unsupported' | 'duplicate' | 'queue_full';
+  reason?: 'out_of_scope' | 'self_echo' | 'unsupported' | 'duplicate' | 'queue_full' | 'shutting_down';
   message: NormalizedInboundMessage;
   context?: AssembledContext;
   announcementId?: string;

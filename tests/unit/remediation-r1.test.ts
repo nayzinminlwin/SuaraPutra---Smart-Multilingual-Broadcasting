@@ -112,7 +112,8 @@ describe('remediation R1 foundation fixes', () => {
     expect(applicationDatabase.prepare('SELECT version FROM _migrations ORDER BY version').all()).toEqual([
       { version: '001_initial_schema' },
       { version: '002_delivery_attempts' },
-      { version: '003_remediation' }
+      { version: '003_remediation' },
+      { version: '004_failed_delivery_requeue' }
     ]);
 
     const migrations = join(directory, 'migrations');

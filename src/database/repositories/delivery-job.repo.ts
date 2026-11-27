@@ -13,6 +13,34 @@ type DeliveryRow = {
   sent_at: string | null; updated_at: string;
 };
 
+export type FailedDeliveryJobSummary = Readonly<{
+  id: string;
+  announcementId: string;
+  announcementSeq: number;
+  sourceTimestampMs: number;
+  languageCode: DeliveryJobInput['languageCode'];
+  attempts: number;
+  maxAttempts: number;
+  lastErrorCode: string | null;
+  failedPermanentlyAt: string;
+  createdAt: string;
+  updatedAt: string;
+}>;
+
+type FailedDeliveryJobRow = {
+  id: string;
+  announcement_id: string;
+  announcement_seq: number;
+  source_timestamp_ms: number;
+  language_code: DeliveryJobInput['languageCode'];
+  attempts: number;
+  max_attempts: number;
+  last_error_code: string | null;
+  failed_permanently_at: string;
+  created_at: string;
+  updated_at: string;
+};
+
 const DELIVERY_JOB_COLUMNS = [
   'id', 'announcement_id', 'announcement_seq', 'source_timestamp_ms', 'language_code',
   'language_order', 'target_group_jid', 'payload_type', 'text_content', 'media_local_path',
@@ -88,6 +116,33 @@ export class DeliveryJobRepository {
     return rows.map(map);
   }
 
+  listFailedJobs(limit: number): FailedDeliveryJobSummary[] {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+      throw new RangeError('Failed-job limit must be an integer between 1 and 100');
+    }
+    const rows = this.client.prepare(`
+      SELECT id, announcement_id, announcement_seq, source_timestamp_ms, language_code,
+        attempts, max_attempts, last_error_code, failed_permanently_at, created_at, updated_at
+      FROM delivery_jobs
+      WHERE status = 'failed_permanent'
+      ORDER BY failed_permanently_at DESC, source_timestamp_ms ASC, announcement_seq ASC, language_order ASC
+      LIMIT ?
+    `).all(limit) as FailedDeliveryJobRow[];
+    return rows.map((row) => ({
+      id: row.id,
+      announcementId: row.announcement_id,
+      announcementSeq: row.announcement_seq,
+      sourceTimestampMs: row.source_timestamp_ms,
+      languageCode: row.language_code,
+      attempts: row.attempts,
+      maxAttempts: row.max_attempts,
+      lastErrorCode: row.last_error_code,
+      failedPermanentlyAt: row.failed_permanently_at,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at
+    }));
+  }
+
   pollNext(): Pick<DeliveryJob, 'id'> | null {
     const row = this.client.prepare(`
       SELECT candidate.id
@@ -142,8 +197,12 @@ export class DeliveryJobRepository {
   markFailure(id: string, status: Extract<DeliveryStatus, 'retry_wait' | 'uncertain' | 'failed_permanent'>, code: string, message: string, nextAttemptAt?: string): void {
     this.transition(id, `
       status = ?, last_error_code = ?, last_error_message = ?, next_attempt_at = COALESCE(?, next_attempt_at),
+      failed_permanently_at = CASE
+        WHEN ? = 'failed_permanent' THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        ELSE NULL
+      END,
       lease_owner = NULL, lease_expires_at = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-    `, [status, code, message, nextAttemptAt ?? null], ['sending']);
+    `, [status, code, message, nextAttemptAt ?? null, status], ['sending']);
   }
 
   resolveUncertain(
@@ -160,11 +219,15 @@ export class DeliveryJobRepository {
             WHEN ? = 'sent' THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
             ELSE sent_at
           END,
+          failed_permanently_at = CASE
+            WHEN ? = 'failed_permanent' THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            ELSE NULL
+          END,
           lease_owner = NULL,
           lease_expires_at = NULL,
           updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
       WHERE id = ? AND status = 'uncertain'
-    `).run(actualStatus, actualStatus, id);
+    `).run(actualStatus, actualStatus, actualStatus, id);
     if (result.changes !== 1) {
       const existing = this.findById(id);
       if (!existing) throw new Error(`Delivery job not found: ${id}`);
@@ -173,6 +236,28 @@ export class DeliveryJobRepository {
     const resolved = this.findById(id);
     if (!resolved) throw new Error(`Resolved delivery job could not be read: ${id}`);
     return resolved;
+  }
+
+  requeue(id: string): DeliveryJob {
+    const result = this.client.prepare(`
+      UPDATE delivery_jobs
+      SET status = 'pending', attempts = 0,
+          next_attempt_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+          lease_owner = NULL, lease_expires_at = NULL,
+          outgoing_message_id = NULL, sent_at = NULL,
+          last_error_code = NULL, last_error_message = NULL,
+          failed_permanently_at = NULL,
+          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+      WHERE id = ? AND status = 'failed_permanent'
+    `).run(id);
+    if (result.changes !== 1) {
+      const existing = this.findById(id);
+      if (!existing) throw new Error(`Delivery job not found: ${id}`);
+      throw new Error(`Delivery job is not failed_permanent: ${id}`);
+    }
+    const requeued = this.findById(id);
+    if (!requeued) throw new Error(`Requeued delivery job could not be read: ${id}`);
+    return requeued;
   }
 
   recoverExpiredSending(): number {
