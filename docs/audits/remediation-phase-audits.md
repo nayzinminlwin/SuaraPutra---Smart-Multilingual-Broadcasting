@@ -1,7 +1,7 @@
 # Remediation Phase Audit Log (R1–R8)
 
-**Review date:** 2026-03-26
-**Reviewed through:** `dev` R5 implementation, commit `fb27e7b`
+**Review date:** 2026-11-27
+**Reviewed through:** `dev` R5 follow-up review; implementation commit `fb27e7b`
 **Document status:** Ongoing; R1–R5 recorded, with R6–R8 to be appended after their audits.
 **Review type:** Consolidated implementation review from this development session; this is not an independent QA sign-off.
 
@@ -234,6 +234,9 @@ live-provider verification remain outstanding.
 - **Recommendation:** Schedule a separately scoped Zod 4 compatibility and
   regression review. No major dependency migration was made without
   authorization in R5.
+- **2026-11-27 recheck:** `npm audit --omit=dev --json` still reports one high
+  advisory for the installed `zod@3.25.76` (`GHSA-mrhx-c7xc-m3w5`), with the
+  reported fix at `zod@4.6.7`. No dependency change was made during this audit.
 
 ### Finding R5-B — Required schema generator is deprecated upstream
 
@@ -287,6 +290,66 @@ live-provider verification remain outstanding.
 - **Recommendation:** Have the Tester run the approved synthetic prompt
   injection evaluation set without using production WhatsApp data. Review
   provider retention and regional-processing terms before enabling real data.
+
+### R5 follow-up audit — 2026-11-27
+
+**Build under review:** `dev` HEAD `fa61639`; R5 implementation commit
+`fb27e7b`.
+**Review type:** Second-pass implementation audit; not independent Tester QA.
+**Scope:** Re-reviewed `AiProcessor`, its rate limiter/provider/accounting
+boundaries, the R5 plan and architecture contracts, and the existing R5 tests.
+
+The implementation continues to enforce provider schema validation, bounded
+retries, prompt/data separation, normalized URL validation, and common rate
+limiting for normal processing and interrupted-work recovery. No new
+translation correctness or routing defect was identified in this pass.
+
+**Re-verification:**
+
+- **Passed:** `npm test -- tests/unit/remediation-r5.test.ts` — 1 file, 9 tests.
+- **Dependency audit:** `npm audit --omit=dev --json` — 1 high, 0 critical
+  production dependency advisories; the Zod advisory described in R5-A remains.
+- **Not rerun:** Full test suite, typecheck, and build. No live Gemini calls or
+  production data were used.
+
+#### Finding R5-F — Token bucket permits a full-minute burst
+
+- **Severity:** Medium
+- **Status:** Policy clarification / operational risk; not a deviation from
+  the plan's token-bucket implementation or its 15-request test.
+- **Finding:** The limiter starts with `AI_RATE_LIMIT_RPM` available tokens.
+  At the default of 10, ten simultaneous calls can pass immediately; the
+  eleventh waits about six seconds. This limits the sustained average rate,
+  but it is not a strict rolling-window ceiling of ten calls in every
+  60-second interval.
+- **Impact:** If the provider applies a strict per-minute quota or a lower
+  burst/concurrency quota, the initial burst may still produce `429` responses
+  and trigger retries. The existing test verifies that requests 11–15 wait;
+  it does not assert that the first ten are paced.
+- **Recommendation:** Before live use, confirm the applicable provider quota
+  semantics. If ten per rolling minute is a hard ceiling, use a sliding-window
+  limiter or a smaller separately defined burst capacity and test its boundary.
+
+#### Finding R5-G — Token records do not identify the model/prompt revision
+
+- **Severity:** Low
+- **Status:** Observability follow-up
+- **Finding:** `AI_TOKEN_USAGE` records include the entity, an attempt number,
+  and token counts, but not provider/model identity or a prompt version/hash.
+  The attempt number is local to each `generateWithRetry()` invocation and
+  restarts for validation regenerations, so multiple provider calls for one
+  message can carry the same attempt value.
+- **Impact:** If the configured provider, model, or prompt changes, historical
+  usage is harder to attribute and reproduce. Event ordering still provides
+  some context, and the current deployment uses a single configured provider
+  and model.
+- **Recommendation:** Add safe provider/model and prompt-version metadata plus
+  a unique provider-request or generation sequence identifier to usage logs.
+  Do not include prompt contents or message text.
+
+**Second-pass assessment:** The focused R5 tests pass, but production readiness
+still depends on the open Zod advisory decision, independent Tester QA, provider
+quota confirmation, and the previously recorded live-provider/privacy review.
 
 ## Cross-Phase Verification and Release Limits
 
