@@ -42,7 +42,9 @@ describe('Phase 6 end-to-end pipeline', () => {
       DELIVERY_POLL_INTERVAL_MS: 200, DELIVERY_PACING_MS: 0, DELIVERY_SEND_TIMEOUT_MS: 5000,
       DATA_RETENTION_DAYS: 14, BROADCAST_KILL_SWITCH: false,
       WEB_ADMIN_ENABLED: 'false', WEB_ADMIN_PORT: 3000,
-      ...overrides
+      ...overrides,
+      MAX_INGESTION_QUEUE_SIZE: overrides.MAX_INGESTION_QUEUE_SIZE ?? 100,
+      CONTENT_DEDUP_WINDOW_SECONDS: overrides.CONTENT_DEDUP_WINDOW_SECONDS ?? 60
     };
   }
 

@@ -153,6 +153,8 @@ describe('remediation R3 extracted components', () => {
       CONTEXT_MAX_MESSAGES: 5,
       CONTEXT_WINDOW_SECONDS: 300,
       MAX_CONCURRENT_INGESTIONS: 1,
+      MAX_INGESTION_QUEUE_SIZE: 100,
+      CONTENT_DEDUP_WINDOW_SECONDS: 60,
       MAX_MEDIA_BYTES: 1024 * 1024,
       DELIVERY_POLL_INTERVAL_MS: 200,
       DELIVERY_PACING_MS: 500,
@@ -288,13 +290,13 @@ describe('remediation R3 extracted components', () => {
     const pipeline = new AnnouncementPipeline({
       contextMaxMessages: 5,
       contextWindowSeconds: 300,
-      destinationGroups: destinations,
       sources: harness.sources,
       announcements: harness.announcements,
-      deliveryJobs: harness.jobs,
       database: harness.client,
       translations: harness.translations,
-      deliveryQueue: harness.queue
+      onAnnouncementReady: (announcement) => {
+        harness.queue.persistAnnouncement(announcement);
+      }
     });
     const message: NormalizedInboundMessage = {
       tracer,
@@ -360,12 +362,13 @@ describe('remediation R3 extracted components', () => {
     const pipeline = new AnnouncementPipeline({
       contextMaxMessages: config.CONTEXT_MAX_MESSAGES,
       contextWindowSeconds: config.CONTEXT_WINDOW_SECONDS,
-      destinationGroups: destinations,
       sources,
       announcements,
-      deliveryJobs: jobs,
       database: client,
-      translations
+      translations,
+      onAnnouncementReady: (announcement) => {
+        application.queue.persistAnnouncement(announcement);
+      }
     });
     const source = sources.insert(sourceInput('injected-pipeline-source'));
     const evaluate = vi.spyOn(gatekeeper, 'evaluate').mockResolvedValue({

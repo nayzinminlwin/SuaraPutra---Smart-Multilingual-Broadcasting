@@ -1,13 +1,13 @@
 # Remediation Phase Audit Log (R1–R8)
 
 **Review date:** 2026-11-27
-**Reviewed through:** `dev` R5 follow-up review; implementation commit `fb27e7b`
-**Document status:** Ongoing; R1–R5 recorded, with R6–R8 to be appended after their audits.
+**Reviewed through:** `dev` R6 implementation review; commit hash recorded in the phase completion report
+**Document status:** Ongoing; R1–R6 recorded, with R7–R8 to be appended after their audits.
 **Review type:** Consolidated implementation review from this development session; this is not an independent QA sign-off.
 
 ## Executive Summary
 
-The R1–R5 changes address the core issues identified in the remediation plan.
+The R1–R6 changes address the core issues identified in the remediation plan.
 Two safety findings surfaced during the R1/R2 reviews and were fixed before
 those phases were considered complete. The R3 structural review found no
 regression against its stated acceptance criteria. The R4 implementation
@@ -16,9 +16,13 @@ documentation conflict that should be corrected and operational follow-ups
 around restore procedures and retention scheduling. R5's core acceptance
 criteria passed synthetic verification; its review surfaced an existing
 high-severity Zod advisory, a deprecated schema-generation dependency, and
-operational limits around usage retention and process-local rate state.
+operational limits around usage retention and process-local rate state. R6's
+specified ingestion/delivery boundary, queue, recovery, and media-error
+behaviors passed the full synthetic test suite and typecheck; its review
+records the risks of time-bounded content suppression and the lack of an
+operator-facing resolution interface.
 
-No live provider or production data was used for R5 verification. No
+No live provider or production data was used for R5 or R6 verification. No
 production database, WhatsApp account, authentication state, or private
 operational data was accessed.
 
@@ -351,6 +355,94 @@ translation correctness or routing defect was identified in this pass.
 still depends on the open Zod advisory decision, independent Tester QA, provider
 quota confirmation, and the previously recorded live-provider/privacy review.
 
+## Phase R6 — Ingestion Pipeline Improvements
+
+**Review date:** 2026-11-27
+**Review outcome:** The R6 implementation meets the planned code-level
+acceptance criteria and passes the complete test suite and typecheck. This is
+an implementation review, not independent Tester QA or live WhatsApp
+verification.
+
+### R6 implementation review
+
+- Ingestion emits the shared `AnnouncementReadyPayload`; `src/app.ts` wires
+  that callback to `DeliveryQueue.persistAnnouncement`. The ingestion
+  orchestrator has no delivery-module import.
+- Pending items are inserted in stable `(timestampMs, arrivalSeq)` order.
+  The waiting queue is bounded, rejects excess work with a warning, and
+  records depth in trace metadata. The configured limit excludes the
+  in-flight item, matching the plan's `pendingQueue.length` rule.
+- The source media buffer remains unchanged. Processed results release their
+  buffer through a cloned object, and content hashes are computed from the
+  media bytes before persistence. Tests cover source-buffer identity and
+  image hash formulas.
+- Content-hash deduplication remains global as specified, with timestamps
+  bounded on both sides of the incoming message so an out-of-window future
+  timestamp cannot create a false match.
+- Interrupted `IMAGE_ONLY` announcements are requeued only when the persisted
+  media file is available. Missing files produce a warning, no jobs, and a
+  `held_validation_failed` status because the current status model has no
+  media-specific hold state.
+- `MediaSizeExceededError` now warns and skips only the offending upsert item;
+  later valid messages in the same batch continue.
+- `DeliveryQueue.resolveUncertain()` accepts only `sent` or `failed_permanent`.
+  The job transition, resolution event, and announcement reconciliation are
+  transactional. Tests cover both outcomes, invalid transitions, and
+  rollback if event logging fails.
+- **Evidence:** full `npm test` — 13 files / 120 tests passed;
+  `npm run typecheck` passed. No live WhatsApp account, model provider, or
+  production data was used.
+
+### Finding R6-A — Time-bounded content-hash deduplication can suppress a distinct notice
+
+- **Severity:** Medium
+- **Status:** Known policy risk; implemented as explicitly specified by R6
+- **Finding:** The content-hash lookup is global across source groups and
+  suppresses a message when a matching hash exists within the configured
+  timestamp window. This may reject a legitimate repeat or an identical
+  announcement submitted to two configured source groups.
+- **Impact:** A time-bounded fingerprint reduces duplicate work but cannot
+  distinguish a retransmission from a distinct event with identical content.
+  The project reliability guidance otherwise treats a content fingerprint
+  only as a secondary similarity signal, not sufficient identity by itself.
+- **Recommendation:** Before increasing the window or adding source groups,
+  decide whether deduplication should be scoped by `chat_jid` and/or limited
+  to stronger retransmission evidence. Retain the current 60-second default
+  only as the narrow R6 behavior requested by the remediation plan.
+
+### Finding R6-B — Missing image media uses a validation hold status
+
+- **Severity:** Low
+- **Status:** Safely handled; schema semantics follow-up
+- **Finding:** Interrupted image-only work with a missing media file is held
+  using `held_validation_failed`, although the failure is media availability,
+  not translation validation.
+- **Impact:** The work is not silently discarded or queued with an unusable
+  path, but dashboards and reports cannot distinguish the cause by status
+  alone. A warning log identifies the specific recovery condition.
+- **Recommendation:** If operators need separate remediation actions, add a
+  dedicated held-media status in a future schema phase with migration and
+  lifecycle tests.
+
+### Finding R6-C — Uncertain resolution has no operator-facing surface yet
+
+- **Severity:** Low
+- **Status:** Integration follow-up
+- **Finding:** The public `DeliveryQueue.resolveUncertain()` method is
+  callable by backend code through the application queue, but this repository
+  does not yet expose an authenticated dashboard action or standalone CLI
+  workflow.
+- **Impact:** The state transition and audit event are implemented, but an
+  operator must currently invoke the backend method through an integration
+  rather than a supported user-facing workflow.
+- **Recommendation:** Add a protected admin/CLI entry point in the authorized
+  interface phase. Require the operator to verify the remote outcome before
+  resolving; never add an automatic resend from `uncertain`.
+
+**Second-pass assessment:** The full synthetic regression suite and typecheck
+pass. Independent Tester QA and the follow-up decisions above remain necessary
+before production release.
+
 ## Cross-Phase Verification and Release Limits
 
 The phase development logs record the implementation-time checks:
@@ -362,6 +454,7 @@ The phase development logs record the implementation-time checks:
 | R3 | Full suite: 11 files, 100 tests; typecheck and build passed. |
 | R4 | Full suite: 12 files, 104 tests; typecheck and build passed. |
 | R5 | Full suite: 13 files, 114 tests; typecheck and build passed. |
+| R6 | Full suite: 13 files, 120 tests; typecheck passed. |
 
 During the R4 review, the focused R4 and end-to-end tests were rerun: 2 files,
 10 tests passed; typecheck passed. The full suite/build were not rerun as part
@@ -385,6 +478,10 @@ production-database validation.
    indefinite retention becomes an operational concern.
 7. Decide whether production AI usage requires longer-lived cost reporting or
    a daily token-budget guard.
+8. Revisit the 60-second global content-hash suppression policy before
+   increasing the dedup window or configuring more source groups.
+9. Provide an authenticated operator/CLI workflow for resolving uncertain
+   deliveries, with explicit remote-outcome verification.
 
 The [remediation plan](./remediation-plan.md) remains authoritative for phase
 scope and acceptance criteria; this report records review findings and their

@@ -64,7 +64,9 @@ describe('remediation R1 foundation fixes', () => {
       BROADCAST_KILL_SWITCH: false,
       WEB_ADMIN_ENABLED: 'false',
       WEB_ADMIN_PORT: 3000,
-      ...overrides
+      ...overrides,
+      MAX_INGESTION_QUEUE_SIZE: overrides.MAX_INGESTION_QUEUE_SIZE ?? 100,
+      CONTENT_DEDUP_WINDOW_SECONDS: overrides.CONTENT_DEDUP_WINDOW_SECONDS ?? 60
     };
   }
 

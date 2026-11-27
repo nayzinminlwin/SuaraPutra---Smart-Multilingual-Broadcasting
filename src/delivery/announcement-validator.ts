@@ -9,6 +9,13 @@ export function validateDeliveryTranslations(
   translations: ReadonlyArray<DeliveryTranslation>,
   payloadType: MessageKind
 ): void {
+  if (payloadType === 'IMAGE_ONLY') {
+    if (translations.length !== 0) {
+      throw new Error('IMAGE_ONLY announcements must not include translations');
+    }
+    return;
+  }
+
   const expected = new Set(['ms', 'en', 'zh-CN', 'ta']);
   const seen = new Set<string>();
   for (const translation of translations) {
@@ -22,7 +29,7 @@ export function validateDeliveryTranslations(
     if (typeof translation.content !== 'string' || translation.content.length > 4096) {
       throw new Error(`Translation ${translation.languageCode} has invalid content length`);
     }
-    if (payloadType !== 'IMAGE_ONLY' && translation.content.trim().length === 0) {
+    if (translation.content.trim().length === 0) {
       throw new Error(`Translation ${translation.languageCode} has invalid content length`);
     }
   }

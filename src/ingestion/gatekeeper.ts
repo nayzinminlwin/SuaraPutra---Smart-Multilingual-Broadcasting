@@ -10,6 +10,7 @@ import { MediaStore, type StoredMedia } from './media-store.js';
 export interface IngestionGatekeeperOptions {
   sourceGroupJid?: string;
   sourceGroupJids?: readonly string[];
+  contentDedupWindowSeconds?: number;
   botJid?: string | null;
   botJidProvider?: string | string[] | null | (() => string | string[] | null);
   mediaStore: MediaStore;
@@ -65,7 +66,14 @@ export class IngestionGatekeeper {
       return { accepted: false, reason: 'unsupported' };
     }
     gate(true, 'GATE_3_SUPPORTED_KIND');
-    if (!gate(!this.deduplicator.isDuplicate(message), 'GATE_4_DEDUPLICATION')) {
+    const contentHash = this.deduplicator.contentHash(message);
+    const isDuplicate = this.deduplicator.isDuplicate(message) ||
+      this.deduplicator.isRecentContentDuplicate(
+        contentHash,
+        message.timestampMs,
+        (this.options.contentDedupWindowSeconds ?? 60) * 1000
+      );
+    if (!gate(!isDuplicate, 'GATE_4_DEDUPLICATION')) {
       tracer.endCheckpoint('CP03_GATE_CHECKS', { rejectedGate: 4 });
       return { accepted: false, reason: 'duplicate' };
     }
@@ -74,24 +82,21 @@ export class IngestionGatekeeper {
     if (message.media) {
       if (!message.media.buffer) throw new Error(`Image message ${message.messageId} has no media buffer`);
       media = await this.options.mediaStore.save(message.messageId, message.media.mimeType, message.media.buffer);
-      message.media.buffer = null;
     }
-    console.log(`[TRACE:${tracer.traceId}] [CP03_GATE_CHECKS] GATE_5_MEDIA_PERSISTENCE`, {
-      passed: true, ramBufferReleased: message.media?.buffer === null
-    });
+    console.log(`[TRACE:${tracer.traceId}] [CP03_GATE_CHECKS] GATE_5_MEDIA_PERSISTENCE`, { passed: true });
     const source = this.options.sources.insert({
       id: deterministicId('source', message.chatJid, message.messageId),
       chatJid: message.chatJid, messageId: message.messageId, senderJid: message.senderJid,
       senderPushName: message.senderPushName, timestampMs: message.timestampMs,
       messageKind,
-      textContent: message.text, contentHash: this.deduplicator.contentHash(message),
+      textContent: message.text, contentHash,
       quotedMessageId: message.quotedMessageId, quotedParticipantJid: message.quotedParticipantJid,
       quotedText: message.quotedText, mediaLocalPath: media?.localPath ?? null,
       mediaMimeType: media?.mimeType ?? message.media?.mimeType ?? null,
       mediaSha256Hex: media?.sha256Hex ?? message.media?.fileSha256Hex ?? null,
       rawPayloadJson: message.rawPayloadJson
     });
-    tracer.endCheckpoint('CP03_GATE_CHECKS', { accepted: true, ramBufferReleased: message.media?.buffer === null });
+    tracer.endCheckpoint('CP03_GATE_CHECKS', { accepted: true });
     return { accepted: true, source, media };
   }
 

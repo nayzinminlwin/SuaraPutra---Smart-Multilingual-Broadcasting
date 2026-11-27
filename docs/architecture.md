@@ -33,8 +33,8 @@ SuaraPutra monitors configured WhatsApp source groups inside an existing WhatsAp
    - **Polished Multi-Version Separated Posts** (e.g., complete English version with footer, followed by a divider, followed by a complete Malay version with footer): The existing complete versions are **separated and placed verbatim** into their respective language fields without re-translating, and only the missing target languages (`Tamil` and `Mandarin`) are translated.
 5. **Deterministic Output & URL Verification:** Before queuing delivery jobs, a fast TypeScript validator verifies that all 4 language strings are non-empty ($\le 4096$ chars) and that every URL (`http://` / `https://`) present in the source text is preserved verbatim across all 4 outputs.
 6. **Untrusted Input & Static Routing:** Incoming WhatsApp messages and bounded context are JSON-encoded inside `<user_context>` delimiters and treated strictly as passive data. The fixed system instruction is sent separately from user content. Model outputs have **zero authority** to specify or alter destination group JIDs, system instructions, or routing configurations.
-7. **At-Most-Once Ambiguous Send Safety:** If an outbound WhatsApp send operation times out, fails with an indeterminate transport state after dispatch has begun, or encounters a local database persistence error after transport acknowledgment, the delivery job transitions to `uncertain` and halts automatic retries to prevent duplicate group broadcasts.
-8. **Google Cloud `e2-micro` Resource Guardrails:** To operate reliably within Google Cloud Compute Engine's `e2-micro` instance (`1 GB` RAM, `30 GB pd-standard` disk, `1 GB/month` egress), the system enforces strict sequential FIFO ingestion (`MAX_CONCURRENT_INGESTIONS = 1`), eager `Buffer` release after disk write, single-read media dispatch, and scheduled daily retention pruning.
+7. **At-Most-Once Ambiguous Send Safety:** If an outbound WhatsApp send operation times out, fails with an indeterminate transport state after dispatch has begun, or encounters a local database persistence error after transport acknowledgment, the delivery job transitions to `uncertain` and halts automatic retries. An operator-facing integration may resolve it only as `sent` or `failed_permanent`; each resolution is persisted with an event log entry.
+8. **Google Cloud `e2-micro` Resource Guardrails:** To operate reliably within Google Cloud Compute Engine's `e2-micro` instance (`1 GB` RAM, `30 GB pd-standard` disk, `1 GB/month` egress), the system enforces strict sequential FIFO ingestion (`MAX_CONCURRENT_INGESTIONS = 1`), bounded waiting work (`MAX_INGESTION_QUEUE_SIZE`), eager buffer release on returned messages without mutating adapter input, single-read media dispatch, and scheduled daily retention pruning.
 
 ---
 
@@ -408,9 +408,10 @@ When `WHATSAPP_ADAPTER_MODE=baileys` is enabled:
 To guarantee that fast passthrough messages (`IMAGE_ONLY`) and out-of-order event batches never overtake earlier messages that require AI translation (`TEXT` or `IMAGE_CAPTION`)—and to keep peak RAM usage minimal on the `e2-micro` instance—`MessageIngestor` processes all incoming messages through a **strict single-concurrency FIFO queue (`MAX_CONCURRENT_INGESTIONS = 1`)**:
 
 1. **Timestamp-Sorted FIFO Serialization (`CP02_FIFO_WAIT`):**
-   - When `adapter.onMessage` fires, the message enters `pendingQueue` and starts `CP02_FIFO_WAIT` on its `PipelineTracer`.
-   - If the worker is currently busy processing an earlier message, any waiting items in `pendingQueue` are sorted before the next dequeue by `(msg.timestampMs ASC, arrivalSeq ASC)`.
-   - When the worker dequeues the next message, it closes `CP02_FIFO_WAIT` on the tracer. Message $N+1$ never begins routing or queueing until Message $N$ has completely finished AI processing and queued its 4 delivery jobs in SQLite.
+      - When `adapter.onMessage` fires, the message enters `pendingQueue` and starts `CP02_FIFO_WAIT` on its `PipelineTracer`.
+      - Pending items are inserted into timestamp/arrival order using binary search on `(msg.timestampMs ASC, arrivalSeq ASC)` rather than sorting the full queue on each drain.
+      - When the worker dequeues the next message, it closes `CP02_FIFO_WAIT` on the tracer. Message $N+1$ never begins routing or queueing until Message $N$ has completely finished AI processing and queued its 4 delivery jobs in SQLite.
+      - `pendingQueue` is bounded by `MAX_INGESTION_QUEUE_SIZE` (default `100`; waiting items only, excluding the in-flight item). At capacity, the new message is rejected with a warning and queue-depth trace metadata; it is not persisted.
 2. **Five-Gate Filter (`CP03_GATE_CHECKS`):** Inside the sequential FIFO worker, each `NormalizedInboundMessage` passes through five gates (and the `source_messages` insert) wrapped inside `CP03_GATE_CHECKS`:
 
 | Gate | Check Performed | Action on Failure |
@@ -418,13 +419,15 @@ To guarantee that fast passthrough messages (`IMAGE_ONLY`) and out-of-order even
 | **Gate 1: Source Scope** | `msg.chatJid` belongs to the configured source-group JID set, including the legacy `WHATSAPP_SOURCE_GROUP_JID` | Silently ignore; do not write to DB (prevents noise from destination groups or DMs). |
 | **Gate 2: Loop & Self-Echo** | `msg.fromMe === false` AND `msg.senderJid !== resolveBotJid()` (where `resolveBotJid` dynamically queries `adapter.getBotJid()` after connection) | Silently ignore; prevents infinite broadcast loops even when `botJid` becomes available only after socket connection. |
 | **Gate 3: Supported Kind** | `msg.kind !== 'UNSUPPORTED'` | Log `DEBUG` event; ignore unsupported media types (`video`, `sticker`, `poll`, etc.). |
-| **Gate 4: Primary Deduplication** | Check SQLite `source_messages` for existing `(chat_jid, message_id)` | Log `INFO` duplicate event; return early without reprocessing. |
-| **Gate 5: Media Persistence & Eager Buffer Release** | If `msg.kind` is `IMAGE_CAPTION` or `IMAGE_ONLY`, verify `msg.media.buffer.length > 0`, persist to `data/media/${messageId}.${ext}`, and **immediately set `msg.media.buffer = null`** | Log `ERROR` media failure; freeing the buffer immediately prevents holding raw image buffers in RAM during async AI calls. |
+| **Gate 4: Message and Content Deduplication** | Check SQLite for existing `(chat_jid, message_id)` and matching `content_hash` within `CONTENT_DEDUP_WINDOW_SECONDS` (default `60`; `0` disables content-hash deduplication) | Return early without reprocessing either duplicate. |
+| **Gate 5: Media Persistence & Buffer Release** | If `msg.kind` is `IMAGE_CAPTION` or `IMAGE_ONLY`, verify `msg.media.buffer.length > 0` and persist to `data/media/${messageId}.${ext}`. Queueing clones the message/media objects; the returned processed message has its buffer set to `null` without mutating the adapter's input. | Media persistence errors propagate; oversized media is skipped with a warning at normalization. |
 
 Once Gates 1–5 pass, the message is atomically inserted into `source_messages` (receiving a monotonically increasing `ingestion_seq` integer) with a computed SHA-256 `content_hash` before closing `CP03_GATE_CHECKS`:
 - For `TEXT`: $\text{SHA256}(\text{normalizeWhitespace}(\text{text}))$
 - For `IMAGE_CAPTION`: $\text{SHA256}(\text{fileSha256Hex} \mathbin{\Vert} \text{":"} \mathbin{\Vert} \text{normalizeWhitespace}(\text{caption}))$
 - For `IMAGE_ONLY`: $\text{SHA256}(\text{fileSha256Hex})$
+
+After processing and, for AI paths, validation, ingestion emits an `AnnouncementReadyPayload` through `onAnnouncementReady`; application composition (`src/app.ts`) connects that callback to `DeliveryQueue.persistAnnouncement`. Ingestion itself does not import delivery modules.
 
 ### 4.2 Three-Path Media & Message Routing (With Pre-AI Durable Announcement State)
 After persisting the `source_messages` row, the FIFO ingestor routes execution by `msg.kind` and awaits completion before advancing to the next message in the FIFO queue:
@@ -826,8 +829,8 @@ stateDiagram-v2
     sending --> uncertain : Send timeout (30s) OR crash lease expired
     pending --> cancelled : Operator / Kill-switch cancels job
     retry_wait --> cancelled : Operator / Kill-switch cancels job
-    uncertain --> sent : Manual/Automated reconciliation confirms delivery
-    uncertain --> pending : Operator explicitly resets after verifying non-delivery
+    uncertain --> sent : Operator confirms delivery
+    uncertain --> failed_permanent : Operator confirms non-delivery
 ```
 
 ### 7.2 State Definitions & Error Classification (`src/delivery/retry-policy.ts`)
@@ -838,7 +841,7 @@ stateDiagram-v2
 | `sending` | Currently leased by the dispatcher (`lease_expires_at` set to $45\text{ seconds}$ in the future). |
 | `sent` | Terminal success state. `outgoing_message_id` and `sent_at` are recorded. |
 | `retry_wait` | A **known pre-delivery transient error** occurred (e.g., WhatsApp socket disconnected *before* send invocation, local rate-limit wait, temporary 5xx network failure before write) and $\text{attempts} < \text{max\_attempts}$. |
-| `uncertain` | **Quarantine state for ambiguous send outcomes.** Triggered if `adapter.sendMessage()` times out ($>30\text{s}$), throws an indeterminate socket hang-up mid-flight, encounters a post-send database persistence failure, or if a job's `sending` lease expires due to a process crash. **Never auto-retried.** |
+| `uncertain` | **Quarantine state for ambiguous send outcomes.** Triggered if `adapter.sendMessage()` times out ($>30\text{s}$), throws an indeterminate socket hang-up mid-flight, encounters a post-send database persistence failure, or if a job's `sending` lease expires due to a process crash. **Never auto-retried.** `DeliveryQueue.resolveUncertain()` is the backend entry point for an operator/admin caller; it accepts only `sent` or `failed_permanent`, and persists the resolution event and announcement reconciliation transactionally. |
 | `failed_permanent` | Terminal failure state. Triggered if $\text{attempts} \ge \text{max\_attempts}$, or if the error is non-retryable (e.g., bot removed from destination group, invalid group JID, missing local media file, or `INVALID_DELIVERY_PAYLOAD`). |
 | `cancelled` | Administratively cancelled before delivery. |
 
@@ -863,7 +866,8 @@ On application startup (and every $60\text{ seconds}$ thereafter via `DeliveryRe
    - Write a `CRITICAL` entry to `event_logs`.
 2. **Interrupted AI Pipeline Recovery (`announcements.status = 'processing'`):**
    - Query `announcements` where `status = 'processing'` and `updated_at < now - 5 minutes` that have zero `delivery_jobs`, ordered by `source_timestamp_ms ASC, announcement_seq ASC`.
-   - Re-trigger `AiProcessor.process()` safely in chronological order for each `primary_source_message_id`.
+   - For text and image-caption sources, re-trigger `AiProcessor.process()` safely in chronological order.
+   - For `IMAGE_ONLY`, verify the persisted media file exists before recreating passthrough jobs. If it is missing, keep the announcement held, create no jobs, and log a warning; do not silently drop it or queue an unusable payload.
 3. **Bounded Graceful Shutdown (`src/app.ts`):**
    - Upon receiving `SIGINT` or `SIGTERM` (or `app.stop()`), the composition root stops claiming new jobs, awaits any active in-flight `dispatchNext()` Promise (up to `DELIVERY_SEND_TIMEOUT_MS`), stops `DeliveryRecoveryScheduler` and the daily retention timer, disconnects `IWhatsAppAdapter`, and checkpoints/closes the SQLite WAL database.
 
@@ -910,6 +914,8 @@ export const EnvConfigSchema = z.object({
 
   // FIFO Concurrency, Resource Guardrails & Delivery Queue Configuration
   MAX_CONCURRENT_INGESTIONS: z.coerce.number().int().min(1).max(1).default(1), // Strict FIFO = 1
+  MAX_INGESTION_QUEUE_SIZE: z.coerce.number().int().min(1).max(10000).default(100),
+  CONTENT_DEDUP_WINDOW_SECONDS: z.coerce.number().int().min(0).max(3600).default(60),
   MAX_MEDIA_BYTES: z.coerce.number().int().min(1048576).default(10485760), // 10 MiB default
   DELIVERY_POLL_INTERVAL_MS: z.coerce.number().int().min(200).default(1000),
   DELIVERY_PACING_MS: z.coerce.number().int().min(500).default(1500),

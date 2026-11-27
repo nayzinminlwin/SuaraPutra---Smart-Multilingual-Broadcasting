@@ -104,4 +104,8 @@ export class DeliveryAttemptTracker {
     this.events.logRecoveredAttemptsUncertain(job.id, errorCode, recoveredAttempts);
     return recoveredAttempts;
   }
+
+  reconcileAnnouncementStatus(jobId: string): void {
+    this.reconciler.reconcileAnnouncementStatus(jobId);
+  }
 }

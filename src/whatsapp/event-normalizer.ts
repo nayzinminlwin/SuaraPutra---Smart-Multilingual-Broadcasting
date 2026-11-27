@@ -1,4 +1,4 @@
-import { WhatsAppInvalidInputError } from './errors.js';
+import { MediaSizeExceededError, WhatsAppInvalidInputError } from './errors.js';
 import { PipelineTracer } from '../observability/telemetry.js';
 import { BufferJSON } from '@whiskeysockets/baileys';
 import { normalizeUserJid } from './adapter.js';
@@ -91,12 +91,15 @@ function normalizeMessage(
   if (text !== null) kind = 'TEXT';
   if (image) {
     const declaredLength = image.fileLength === undefined ? null : Number(image.fileLength);
-    if (declaredLength !== null && (!Number.isFinite(declaredLength) || declaredLength > options.maxMediaBytes)) {
-      throw new WhatsAppInvalidInputError(`Image exceeds configured media limit for message ${messageId}`);
+    if (declaredLength !== null && !Number.isFinite(declaredLength)) {
+      throw new WhatsAppInvalidInputError(`Image size is invalid for message ${messageId}`);
+    }
+    if (declaredLength !== null && declaredLength > options.maxMediaBytes) {
+      throw new MediaSizeExceededError(`Image exceeds configured media limit for message ${messageId}`);
     }
     const buffer = mediaBuffers[messageId] ?? null;
     if (buffer && buffer.byteLength > options.maxMediaBytes) {
-      throw new WhatsAppInvalidInputError(`Downloaded image exceeds configured media limit for message ${messageId}`);
+      throw new MediaSizeExceededError(`Downloaded image exceeds configured media limit for message ${messageId}`);
     }
     kind = text ? 'IMAGE_CAPTION' : 'IMAGE_ONLY';
     media = {
@@ -156,6 +159,13 @@ export function normalizeUpsert(
       });
       if (result) normalized.push({ ...result, tracer });
     } catch (error) {
+      if (error instanceof MediaSizeExceededError) {
+        console.warn(`[WARN] [CP01_INGEST_NORMALIZE] MEDIA_SIZE_EXCEEDED`, {
+          messageId,
+          errorCode: error.name
+        });
+        continue;
+      }
       console.error(`[TRACE:${tracer.traceId}] [CP01_INGEST_NORMALIZE] FAILED`, {
         messageId,
         error: error instanceof Error ? error.message : 'unknown error'

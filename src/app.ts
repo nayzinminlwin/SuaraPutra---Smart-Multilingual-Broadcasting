@@ -250,11 +250,12 @@ export class SuaraPutraApplication {
         },
         sources,
         announcements,
-        deliveryJobs: jobs,
         database,
         translations,
         aiProcessor: processor,
-        deliveryQueue: queue,
+        onAnnouncementReady: (announcement) => {
+          queue.persistAnnouncement(announcement);
+        },
         onTracer: (announcementId, tracer) => this.storeTracer(announcementId, tracer)
       });
       const gatekeeper = dependencies.ingestionGatekeeper ?? new IngestionGatekeeper(ingestorOptions);

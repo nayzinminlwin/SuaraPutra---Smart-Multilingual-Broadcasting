@@ -118,7 +118,7 @@ describe('Phase 5 delivery queue and dispatcher', () => {
     return harness.queue.persistAnnouncement({
       announcement: value,
       sources: [{ sourceMessageId: value.primarySourceMessageId, role: 'primary' }],
-      translations: (['ms', 'en', 'zh-CN', 'ta'] as const).map((languageCode, index) => ({
+      translations: value.payloadType === 'IMAGE_ONLY' ? [] : (['ms', 'en', 'zh-CN', 'ta'] as const).map((languageCode, index) => ({
         id: `${value.id}-${index}`,
         languageCode,
         content: `Translation ${value.id} ${languageCode}`,
@@ -442,6 +442,57 @@ describe('Phase 5 delivery queue and dispatcher', () => {
     `).get()).toEqual({ count: 4 });
   });
 
+  it('resolves uncertain jobs to sent or failed_permanent and logs each decision', () => {
+    const harness = createHarness();
+    persist(harness, announcement('manual-resolution', 'source-manual-resolution', 1000));
+
+    const sentJob = harness.queue.claimNext('resolution-worker');
+    if (!sentJob) throw new Error('Expected a delivery job to claim');
+    harness.queue.markFailure(sentJob.id, 'uncertain', 'AMBIGUOUS_TIMEOUT', 'Synthetic ambiguous outcome');
+    expect(() => Reflect.apply(harness.queue.resolveUncertain, harness.queue, [sentJob.id, 'pending']))
+      .toThrow(/Invalid uncertain delivery resolution status/);
+    const resolvedSent = harness.queue.resolveUncertain(sentJob.id, 'sent');
+    expect(resolvedSent.status).toBe('sent');
+    expect(resolvedSent.sentAt).not.toBeNull();
+
+    expect(() => harness.queue.resolveUncertain(sentJob.id, 'sent')).toThrow(/not uncertain/);
+
+    const failedJob = harness.queue.claimNext('resolution-worker');
+    if (!failedJob) throw new Error('Expected another delivery job to claim');
+    harness.queue.markFailure(failedJob.id, 'uncertain', 'AMBIGUOUS_TIMEOUT', 'Synthetic ambiguous outcome');
+    const resolvedFailed = harness.queue.resolveUncertain(failedJob.id, 'failed_permanent');
+    expect(resolvedFailed.status).toBe('failed_permanent');
+
+    const events = harness.client.database.prepare(`
+      SELECT details_json FROM event_logs
+      WHERE event_type = 'DELIVERY_JOB_STATE_CHANGED'
+        AND related_entity_id IN (?, ?)
+      ORDER BY id
+    `).all(sentJob.id, failedJob.id) as Array<{ details_json: string }>;
+    expect(events.map(event => JSON.parse(event.details_json))).toContainEqual(
+      { from: 'uncertain', to: 'sent', resolution: 'manual' }
+    );
+    expect(events.map(event => JSON.parse(event.details_json))).toContainEqual(
+      { from: 'uncertain', to: 'failed_permanent', resolution: 'manual' }
+    );
+  });
+
+  it('rolls back uncertain-state resolution when its event cannot be recorded', () => {
+    const harness = createHarness();
+    persist(harness, announcement('resolution-rollback', 'source-resolution-rollback', 1000));
+    const job = harness.queue.claimNext('resolution-worker');
+    if (!job) throw new Error('Expected a delivery job to claim');
+    harness.queue.markFailure(job.id, 'uncertain', 'AMBIGUOUS_TIMEOUT', 'Synthetic ambiguous outcome');
+    const eventSpy = vi.spyOn(harness.eventLogger, 'logJobStateChanged').mockImplementation(() => {
+      throw new Error('Synthetic event persistence failure');
+    });
+
+    expect(() => harness.queue.resolveUncertain(job.id, 'sent')).toThrow('Synthetic event persistence failure');
+    expect(harness.client.database.prepare('SELECT status FROM delivery_jobs WHERE id = ?').get(job.id))
+      .toEqual({ status: 'uncertain' });
+    eventSpy.mockRestore();
+  });
+
   it('quarantines confirmed sends when sent-state persistence fails', async () => {
     const harness = createHarness();
     persist(harness, announcement('post-send-persist', 'source-post-send-persist', 1000));
@@ -540,12 +591,7 @@ describe('Phase 5 delivery queue and dispatcher', () => {
     const result = harness.queue.persistAnnouncement({
       announcement: value,
       sources: [{ sourceMessageId: value.primarySourceMessageId, role: 'primary' }],
-      translations: (['ms', 'en', 'zh-CN', 'ta'] as const).map((languageCode, index) => ({
-        id: `${value.id}-${index}`,
-        languageCode,
-        content: '',
-        validationStatus: 'passed' as const
-      })),
+      translations: [],
       mediaLocalPath: 'synthetic-image.jpg',
       mediaMimeType: 'image/jpeg'
     });

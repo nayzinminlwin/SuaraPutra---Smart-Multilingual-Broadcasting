@@ -11,6 +11,7 @@ export type { IngestionResult } from './announcement-pipeline.js';
 export interface MessageIngestorOptions extends IngestionGatekeeperOptions, AnnouncementPipelineOptions {
   gatekeeper?: IngestionGatekeeper;
   announcementPipeline?: AnnouncementPipeline;
+  maxIngestionQueueSize?: number;
 }
 
 export class MessageIngestor {
@@ -18,15 +19,22 @@ export class MessageIngestor {
     message: NormalizedInboundMessage;
     arrivalSeq: number;
     queuedAt: bigint;
+    queueDepthAtEnqueue: number;
     resolve: (result: IngestionResult) => void;
     reject: (error: unknown) => void;
   }> = [];
   private arrivalSeq = 0;
   private isProcessing = false;
+  private readonly maxIngestionQueueSize: number;
   private readonly gatekeeper: IngestionGatekeeper;
   private readonly pipeline: AnnouncementPipeline;
 
   constructor(options: MessageIngestorOptions) {
+    this.maxIngestionQueueSize = positiveInteger(
+      options.maxIngestionQueueSize,
+      100,
+      'maxIngestionQueueSize'
+    );
     this.gatekeeper = options.gatekeeper ?? new IngestionGatekeeper(options);
     this.pipeline = options.announcementPipeline ?? new AnnouncementPipeline(options);
   }
@@ -49,14 +57,40 @@ export class MessageIngestor {
       tracer.endCheckpoint('CP01_INGEST_NORMALIZE', { bypassedNormalizer: true, durationUs: 0 });
     }
     tracer.startCheckpoint('CP02_FIFO_WAIT');
+    if (this.pendingQueue.length >= this.maxIngestionQueueSize) {
+      const queueDepth = this.pendingQueue.length;
+      tracer.endCheckpoint('CP02_FIFO_WAIT', {
+        queueDepth,
+        maxQueueSize: this.maxIngestionQueueSize,
+        rejected: 'backpressure'
+      });
+      console.warn('[INGESTION_BACKPRESSURE]', {
+        messageId: message.messageId,
+        queueDepth,
+        maxQueueSize: this.maxIngestionQueueSize
+      });
+      return Promise.resolve({
+        accepted: false,
+        reason: 'queue_full',
+        message: releaseMediaBuffer(message)
+      });
+    }
+
     const task = new Promise<IngestionResult>((resolve, reject) => {
-      this.pendingQueue.push({
-        message: { ...message, tracer },
+      const queuedMessage = {
+        ...message,
+        media: message.media ? { ...message.media } : null,
+        tracer
+      };
+      const item = {
+        message: queuedMessage,
         arrivalSeq: this.arrivalSeq++,
         queuedAt: process.hrtime.bigint(),
+        queueDepthAtEnqueue: this.pendingQueue.length + 1,
         resolve,
         reject
-      });
+      };
+      this.insertPending(item);
     });
     void this.drainQueue();
     return task;
@@ -67,14 +101,14 @@ export class MessageIngestor {
     this.isProcessing = true;
     try {
       while (this.pendingQueue.length > 0) {
-        this.pendingQueue.sort((a, b) =>
-          a.message.timestampMs - b.message.timestampMs || a.arrivalSeq - b.arrivalSeq
-        );
         const item = this.pendingQueue.shift();
         if (!item) continue;
         item.message.tracer?.endCheckpoint('CP02_FIFO_WAIT', {
           queueConcurrency: 1,
-          waitUs: Number((process.hrtime.bigint() - item.queuedAt) / 1000n)
+          waitUs: Number((process.hrtime.bigint() - item.queuedAt) / 1000n),
+          queueDepth: this.pendingQueue.length,
+          queueDepthAtEnqueue: item.queueDepthAtEnqueue,
+          maxQueueSize: this.maxIngestionQueueSize
         });
         try {
           item.resolve(await this.process(item.message));
@@ -89,25 +123,60 @@ export class MessageIngestor {
   }
 
   private async process(message: NormalizedInboundMessage): Promise<IngestionResult> {
+    const processedMessage = releaseMediaBuffer(message);
     const gate = await this.gatekeeper.evaluate(message);
-    if (!gate.accepted) return { accepted: false, reason: gate.reason, message };
-    return this.pipeline.process(message, gate);
+    if (!gate.accepted) return { accepted: false, reason: gate.reason, message: processedMessage };
+    return this.pipeline.process(processedMessage, gate);
+  }
+
+  private insertPending(item: {
+    message: NormalizedInboundMessage;
+    arrivalSeq: number;
+    queuedAt: bigint;
+    queueDepthAtEnqueue: number;
+    resolve: (result: IngestionResult) => void;
+    reject: (error: unknown) => void;
+  }): void {
+    let low = 0;
+    let high = this.pendingQueue.length;
+    while (low < high) {
+      const middle = Math.floor((low + high) / 2);
+      const existing = this.pendingQueue[middle];
+      if (!existing) throw new Error('Pending ingestion queue index is out of bounds');
+      const orderedBefore = existing.message.timestampMs < item.message.timestampMs ||
+        (existing.message.timestampMs === item.message.timestampMs && existing.arrivalSeq < item.arrivalSeq);
+      if (orderedBefore) low = middle + 1;
+      else high = middle;
+    }
+    this.pendingQueue.splice(low, 0, item);
   }
 }
 
 export function messageIngestorOptionsFromConfig(
-  config: Pick<EnvConfig, 'WHATSAPP_SOURCE_GROUP_JID' | 'WHATSAPP_SOURCE_GROUP_JIDS' | 'CONTEXT_MAX_MESSAGES' | 'CONTEXT_WINDOW_SECONDS' | 'MEDIA_STORAGE_DIR' | 'MAX_MEDIA_BYTES' | 'WHATSAPP_MALAY_GROUP_JID' | 'WHATSAPP_ENGLISH_GROUP_JID' | 'WHATSAPP_MANDARIN_GROUP_JID' | 'WHATSAPP_TAMIL_GROUP_JID'>,
-  dependencies: Omit<MessageIngestorOptions, 'sourceGroupJid' | 'sourceGroupJids' | 'contextMaxMessages' | 'contextWindowSeconds' | 'destinationGroups' | 'mediaStore'>
+  config: Pick<EnvConfig, 'WHATSAPP_SOURCE_GROUP_JID' | 'WHATSAPP_SOURCE_GROUP_JIDS' | 'CONTEXT_MAX_MESSAGES' | 'CONTEXT_WINDOW_SECONDS' | 'MEDIA_STORAGE_DIR' | 'MAX_MEDIA_BYTES' | 'CONTENT_DEDUP_WINDOW_SECONDS' | 'MAX_INGESTION_QUEUE_SIZE'>,
+  dependencies: Omit<MessageIngestorOptions, 'sourceGroupJid' | 'sourceGroupJids' | 'contextMaxMessages' | 'contextWindowSeconds' | 'mediaStore' | 'contentDedupWindowSeconds' | 'maxIngestionQueueSize'>
 ): MessageIngestorOptions {
   return {
     ...dependencies, sourceGroupJids: getSourceGroupJids(config),
     contextMaxMessages: config.CONTEXT_MAX_MESSAGES, contextWindowSeconds: config.CONTEXT_WINDOW_SECONDS,
-    destinationGroups: {
-      ms: config.WHATSAPP_MALAY_GROUP_JID,
-      en: config.WHATSAPP_ENGLISH_GROUP_JID,
-      'zh-CN': config.WHATSAPP_MANDARIN_GROUP_JID,
-      ta: config.WHATSAPP_TAMIL_GROUP_JID
-    },
+    contentDedupWindowSeconds: config.CONTENT_DEDUP_WINDOW_SECONDS,
+    maxIngestionQueueSize: config.MAX_INGESTION_QUEUE_SIZE,
     mediaStore: new MediaStore(config.MEDIA_STORAGE_DIR, config.MAX_MEDIA_BYTES)
+  };
+}
+
+function positiveInteger(value: number | undefined, defaultValue: number, name: string): number {
+  const resolved = value ?? defaultValue;
+  if (!Number.isInteger(resolved) || resolved < 1) {
+    throw new RangeError(`${name} must be a positive integer`);
+  }
+  return resolved;
+}
+
+function releaseMediaBuffer(message: NormalizedInboundMessage): NormalizedInboundMessage {
+  if (!message.media?.buffer) return message;
+  return {
+    ...message,
+    media: { ...message.media, buffer: null }
   };
 }

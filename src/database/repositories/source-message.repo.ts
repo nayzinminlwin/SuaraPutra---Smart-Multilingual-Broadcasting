@@ -83,6 +83,12 @@ export class SourceMessageRepository {
     ).get(chatJid, messageId));
   }
 
+  existsContentHashInWindow(contentHash: string, fromTimestampMs: number, toTimestampMs: number): boolean {
+    return Boolean(this.client.prepare(
+      'SELECT 1 FROM source_messages WHERE content_hash = ? AND timestamp_ms > ? AND timestamp_ms <= ? LIMIT 1'
+    ).get(contentHash, fromTimestampMs, toTimestampMs));
+  }
+
   findById(id: string): SourceMessage | null {
     const row = this.client.prepare(
       `SELECT ${SOURCE_MESSAGE_COLUMNS} FROM source_messages WHERE id = ?`

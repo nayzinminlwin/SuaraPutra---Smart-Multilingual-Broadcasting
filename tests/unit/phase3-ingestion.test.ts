@@ -1,7 +1,7 @@
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DatabaseClient } from '../../src/database/client.js';
 import { MigrationRunner } from '../../src/database/migrator.js';
 import { AnnouncementRepository } from '../../src/database/repositories/announcement.repo.js';
@@ -46,7 +46,8 @@ describe('Phase 3 ingestion pipeline', () => {
   function createIngestor(
     aiProcessor?: AiProcessor,
     botJidProvider?: () => string | string[] | null,
-    sourceGroupJids: readonly string[] = [sourceJid]
+    sourceGroupJids: readonly string[] = [sourceJid],
+    maxIngestionQueueSize = 100
   ) {
     const directory = mkdtempSync(join(tmpdir(), 'suaraputra-phase3-'));
     const client = new DatabaseClient(join(directory, 'test.sqlite'));
@@ -83,23 +84,28 @@ describe('Phase 3 ingestion pipeline', () => {
         botJidProvider,
         contextMaxMessages: 5,
         contextWindowSeconds: 300,
-        destinationGroups,
         mediaStore: new MediaStore(join(directory, 'media'), 1024 * 1024),
         sources,
         announcements,
-        deliveryJobs: jobs,
         database: client,
         aiProcessor,
-        deliveryQueue: queue
+        onAnnouncementReady: (announcement) => {
+          queue.persistAnnouncement(announcement);
+        },
+        maxIngestionQueueSize
       })
     };
   }
 
-  function textMessage(messageId: string, timestampMs = 1794227520000): NormalizedInboundMessage {
+  function textMessage(
+    messageId: string,
+    timestampMs = 1794227520000,
+    text = 'Community notice https://upm.edu.my/notice'
+  ): NormalizedInboundMessage {
     return {
       chatJid: sourceJid, messageId, senderJid: '60100000001@s.whatsapp.net',
       senderPushName: null, fromMe: false, timestampMs, kind: 'TEXT',
-      text: 'Community notice https://upm.edu.my/notice', quotedMessageId: null,
+      text, quotedMessageId: null,
       quotedParticipantJid: null, quotedText: null, media: null, rawPayloadJson: '{}'
     };
   }
@@ -123,7 +129,10 @@ describe('Phase 3 ingestion pipeline', () => {
   it('accepts messages from each configured source group and keeps context scoped by chat', async () => {
     const { ingestor, sources } = createIngestor(undefined, undefined, [sourceJid, additionalSourceJid]);
     const first = textMessage('primary-message');
-    const second = { ...textMessage('additional-message'), chatJid: additionalSourceJid };
+    const second = {
+      ...textMessage('additional-message', 1794227520000, 'Independent notice https://upm.edu.my/other'),
+      chatJid: additionalSourceJid
+    };
 
     const firstResult = await ingestor.enqueue(first);
     const secondResult = await ingestor.enqueue(second);
@@ -177,6 +186,35 @@ describe('Phase 3 ingestion pipeline', () => {
       .toBe(sha256Hex('A notice with spacing'));
   });
 
+  it('skips an oversized image with a warning and continues the upsert batch', () => {
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const messages = normalizeUpsert({
+      type: 'notify',
+      messages: [
+        {
+          key: { remoteJid: sourceJid, id: 'oversized-image' },
+          messageTimestamp: 100,
+          message: { imageMessage: { mimetype: 'image/jpeg', fileLength: 2048 } }
+        },
+        {
+          key: { remoteJid: sourceJid, id: 'following-text' },
+          messageTimestamp: 101,
+          message: { conversation: 'Synthetic follow-up' }
+        }
+      ]
+    }, {}, { maxMediaBytes: 1024 });
+
+    expect(messages.map(message => message.messageId)).toEqual(['following-text']);
+    expect(warning).toHaveBeenCalledWith(
+      expect.stringContaining('MEDIA_SIZE_EXCEEDED'),
+      expect.objectContaining({ messageId: 'oversized-image', errorCode: 'MediaSizeExceededError' })
+    );
+    expect(error).not.toHaveBeenCalled();
+    warning.mockRestore();
+    error.mockRestore();
+  });
+
   it('persists image media and releases the inbound buffer before returning', async () => {
     const { ingestor, directory, client } = createIngestor();
     const raw = JSON.parse(readFileSync(join(process.cwd(), 'tests', 'fixtures', 'baileys-events', '07_multi_message_split_announcement.json'), 'utf8')) as unknown;
@@ -184,13 +222,28 @@ describe('Phase 3 ingestion pipeline', () => {
       'fixture-07-caption': Buffer.from('synthetic-caption-image'),
       'fixture-07-image': Buffer.from('synthetic-image-only')
     }, { maxMediaBytes: 1024 });
+    const captionBuffer = messages[1]?.media?.buffer;
+    const imageBuffer = messages[2]?.media?.buffer;
+    if (!captionBuffer || !imageBuffer) throw new Error('Expected normalized media buffers');
     const captionResult = await ingestor.enqueue(messages[1]);
     const imageResult = await ingestor.enqueue(messages[2]);
     expect(captionResult.message.media?.buffer).toBeNull();
     expect(imageResult.message.media?.buffer).toBeNull();
+    expect(messages[1]?.media?.buffer).toBe(captionBuffer);
+    expect(messages[2]?.media?.buffer).toBe(imageBuffer);
     expect(client.database.prepare('SELECT COUNT(*) AS count FROM source_messages').get()).toEqual({ count: 2 });
     expect(readFileSync(join(directory, 'media', 'fixture-07-caption.jpg')).byteLength).toBeGreaterThan(0);
     expect(readFileSync(join(directory, 'media', 'fixture-07-image.jpg')).byteLength).toBeGreaterThan(0);
+    expect(client.database.prepare(
+      'SELECT content_hash FROM source_messages WHERE message_id = ?'
+    ).get('fixture-07-caption')).toEqual({
+      content_hash: sha256Hex(`${sha256Hex(captionBuffer)}:See the attached schedule.`)
+    });
+    expect(client.database.prepare(
+      'SELECT content_hash FROM source_messages WHERE message_id = ?'
+    ).get('fixture-07-image')).toEqual({
+      content_hash: sha256Hex(sha256Hex(imageBuffer))
+    });
     expect(client.database.prepare('SELECT COUNT(*) AS count FROM delivery_jobs').get()).toEqual({ count: 4 });
   });
 
@@ -224,10 +277,10 @@ describe('Phase 3 ingestion pipeline', () => {
       sleep: async () => undefined
     });
     const { ingestor, client } = createIngestor(processor);
-    const first = ingestor.enqueue(textMessage('slow-first', 3000));
+    const first = ingestor.enqueue(textMessage('slow-first', 3000, 'First notice https://upm.edu.my/notice'));
     await firstStarted;
-    const early = ingestor.enqueue(textMessage('early-pending', 1000));
-    const middle = ingestor.enqueue(textMessage('middle-pending', 2000));
+    const early = ingestor.enqueue(textMessage('early-pending', 2000, 'Early notice https://upm.edu.my/notice'));
+    const middle = ingestor.enqueue(textMessage('middle-pending', 2000, 'Middle notice https://upm.edu.my/notice'));
     releaseFirst?.();
     const results = await Promise.all([first, early, middle]);
 
@@ -241,6 +294,77 @@ describe('Phase 3 ingestion pipeline', () => {
     ]);
     expect(results[0].message.tracer?.getCheckpoints().map(checkpoint => checkpoint.name))
       .toContain('CP02_FIFO_WAIT');
+  });
+
+  it('rejects new work at queue capacity and records waiting depth', async () => {
+    let markFirstStarted: (() => void) | undefined;
+    let releaseFirst: (() => void) | undefined;
+    const firstStarted = new Promise<void>(resolve => { markFirstStarted = resolve; });
+    const provider = new MockModelProvider([ (request: ModelGenerateRequest) => {
+        if (request.content === 'Active notice') {
+          markFirstStarted?.();
+          return new Promise<unknown>(resolve => {
+            releaseFirst = () => resolve({
+              id: request.id,
+              score: 8,
+              English: 'Active notice',
+              Malay: 'Notis aktif',
+              Tamil: 'செயலில் அறிவிப்பு',
+              Mandarin: '活动通知'
+            });
+          });
+        }
+        return {
+          id: request.id,
+          score: 8,
+          English: 'Queued notice',
+          Malay: 'Notis beratur',
+          Tamil: 'வரிசை அறிவிப்பு',
+          Mandarin: '排队通知'
+        };
+      }]);
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { ingestor } = createIngestor(new AiProcessor({ provider, sleep: async () => undefined }), undefined, [sourceJid], 2);
+
+    const active = ingestor.enqueue(textMessage('backpressure-active', 1000, 'Active notice'));
+    await firstStarted;
+    const queuedOne = ingestor.enqueue(textMessage('backpressure-one', 2000, 'Queued one'));
+    const queuedTwo = ingestor.enqueue(textMessage('backpressure-two', 3000, 'Queued two'));
+    const rejected = await ingestor.enqueue(textMessage('backpressure-rejected', 4000, 'Rejected notice'));
+
+    expect(rejected).toMatchObject({ accepted: false, reason: 'queue_full' });
+    expect(rejected.message.media).toBeNull();
+    expect(warning).toHaveBeenCalledWith('[INGESTION_BACKPRESSURE]', {
+      messageId: 'backpressure-rejected',
+      queueDepth: 2,
+      maxQueueSize: 2
+    });
+
+    releaseFirst?.();
+    const completed = await Promise.all([active, queuedOne, queuedTwo]);
+    const queuedCheckpoint = completed[2].message.tracer?.getCheckpoints().find(checkpoint =>
+      checkpoint.name === 'CP02_FIFO_WAIT'
+    );
+    expect(queuedCheckpoint?.metadata).toMatchObject({
+      queueDepthAtEnqueue: 2,
+      maxQueueSize: 2
+    });
+    warning.mockRestore();
+  });
+
+  it('rejects repeated content within the configured deduplication window', async () => {
+    const { ingestor, client } = createIngestor();
+
+    expect((await ingestor.enqueue(textMessage('content-first', 100_000, 'Same announcement'))).accepted).toBe(true);
+    expect((await ingestor.enqueue(textMessage('content-duplicate', 110_000, 'Same announcement'))).reason)
+      .toBe('duplicate');
+    expect((await ingestor.enqueue(textMessage('content-near-earlier', 50_000, 'Same announcement'))).reason)
+      .toBe('duplicate');
+    expect((await ingestor.enqueue(textMessage('content-outside-earlier', 39_000, 'Same announcement'))).accepted)
+      .toBe(true);
+    expect((await ingestor.enqueue(textMessage('content-after-window', 161_000, 'Same announcement'))).accepted)
+      .toBe(true);
+    expect(client.database.prepare('SELECT COUNT(*) AS count FROM source_messages').get()).toEqual({ count: 3 });
   });
 
   it('serializes a chronological burst and preserves bounded quoted context', async () => {
@@ -405,6 +529,65 @@ describe('Phase 3 ingestion pipeline', () => {
     expect(harness.client.database.prepare(
       'SELECT COUNT(*) AS count FROM delivery_jobs WHERE announcement_id = ?'
     ).get('recovery-announcement')).toEqual({ count: 4 });
+  });
+
+  it('requeues recoverable IMAGE_ONLY work and holds it when its media file is missing', async () => {
+    const harness = createIngestor();
+    const mediaStore = new MediaStore(join(harness.directory, 'media'), 1024);
+    const stored = await mediaStore.save('recover-image-only', 'image/jpeg', Buffer.from('synthetic image'));
+
+    const insertInterruptedImage = (id: string, mediaLocalPath: string) => {
+      const source = harness.sources.insert({
+        id: `${id}-source`,
+        chatJid: sourceJid,
+        messageId: `${id}-source`,
+        senderJid: 'person@s.whatsapp.net',
+        timestampMs: 1794227520000,
+        messageKind: 'IMAGE_ONLY',
+        contentHash: `hash-${id}`,
+        mediaLocalPath,
+        mediaMimeType: 'image/jpeg',
+        rawPayloadJson: '{}'
+      });
+      harness.announcements.createWithSources({
+        id,
+        primarySourceMessageId: source.id,
+        sourceTimestampMs: source.timestampMs,
+        classification: 'announcement',
+        evaluationScore: 0,
+        status: 'processing',
+        payloadType: 'IMAGE_ONLY',
+        mediaLocalPath,
+        mediaMimeType: 'image/jpeg'
+      }, [{ sourceMessageId: source.id, role: 'primary' }]);
+      harness.client.database.prepare(
+        "UPDATE announcements SET updated_at = '2000-01-01T00:00:00.000Z' WHERE id = ?"
+      ).run(id);
+    };
+
+    insertInterruptedImage('recover-image-only', stored.localPath);
+    insertInterruptedImage('missing-image-only', join(harness.directory, 'media', 'missing.jpg'));
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await expect(harness.ingestor.recoverInterrupted('2020-01-01T00:00:00.000Z')).resolves.toBe(1);
+
+    expect(harness.client.database.prepare(
+      'SELECT payload_type, status FROM announcements WHERE id = ?'
+    ).get('recover-image-only')).toEqual({ payload_type: 'IMAGE_ONLY', status: 'queued' });
+    expect(harness.client.database.prepare(
+      'SELECT COUNT(*) AS count FROM delivery_jobs WHERE announcement_id = ? AND payload_type = ?'
+    ).get('recover-image-only', 'IMAGE_ONLY')).toEqual({ count: 4 });
+    expect(harness.client.database.prepare(
+      'SELECT status FROM announcements WHERE id = ?'
+    ).get('missing-image-only')).toEqual({ status: 'held_validation_failed' });
+    expect(harness.client.database.prepare(
+      'SELECT COUNT(*) AS count FROM delivery_jobs WHERE announcement_id = ?'
+    ).get('missing-image-only')).toEqual({ count: 0 });
+    expect(warning).toHaveBeenCalledWith('[IMAGE_ONLY_RECOVERY_MEDIA_MISSING]', {
+      announcementId: 'missing-image-only',
+      errorCode: 'MEDIA_FILE_UNAVAILABLE'
+    });
+    warning.mockRestore();
   });
 
   it('rate limits AI calls while recovering interrupted announcements', async () => {

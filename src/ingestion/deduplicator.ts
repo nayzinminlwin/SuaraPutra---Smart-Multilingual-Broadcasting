@@ -9,6 +9,15 @@ export class MessageDeduplicator {
     return this.sources.exists(message.chatJid, message.messageId);
   }
 
+  isRecentContentDuplicate(contentHash: string, timestampMs: number, windowMs: number): boolean {
+    if (windowMs <= 0) return false;
+    return this.sources.existsContentHashInWindow(
+      contentHash,
+      timestampMs - windowMs,
+      timestampMs + windowMs
+    );
+  }
+
   contentHash(message: NormalizedInboundMessage): string {
     const normalizeWhitespace = (value: string): string => value.trim().replace(/\s+/g, ' ');
     const mediaHash = message.media?.fileSha256Hex ??

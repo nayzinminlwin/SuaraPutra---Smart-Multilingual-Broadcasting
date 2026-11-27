@@ -40,6 +40,8 @@ export const EnvConfigSchema = z.object({
   // Keep ingestion serial until ordering, deduplication, and recovery are safe under parallel processing.
   // Raise this only after those concurrency guarantees have dedicated regression coverage.
   MAX_CONCURRENT_INGESTIONS: z.coerce.number().int().min(1).max(1).default(1),
+  MAX_INGESTION_QUEUE_SIZE: z.coerce.number().int().min(1).max(10000).default(100),
+  CONTENT_DEDUP_WINDOW_SECONDS: z.coerce.number().int().min(0).max(3600).default(60),
   MAX_MEDIA_BYTES: z.coerce.number().int().min(1048576).default(10485760),
   DELIVERY_POLL_INTERVAL_MS: z.coerce.number().int().min(200).default(1000),
   DELIVERY_PACING_MS: z.coerce.number().int().min(500).default(1500),

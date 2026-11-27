@@ -1,8 +1,9 @@
+import { stat } from 'node:fs/promises';
 import { deterministicId, newId } from '../shared/crypto.js';
 import type { LanguageCode } from '../config/groups.js';
+import type { AnnouncementReadyPayload } from '../shared/announcement-ready.js';
 import type { DatabaseClient } from '../database/client.js';
 import { AnnouncementRepository } from '../database/repositories/announcement.repo.js';
-import { DeliveryJobRepository } from '../database/repositories/delivery-job.repo.js';
 import { SourceMessageRepository } from '../database/repositories/source-message.repo.js';
 import { TranslationRepository } from '../database/repositories/translation.repo.js';
 import type { SourceMessage } from '../shared/types.js';
@@ -11,16 +12,11 @@ import { PipelineTracer } from '../observability/telemetry.js';
 import { ContextAssembler, type AssembledContext } from './context-assembler.js';
 import type { GateResult } from './gatekeeper.js';
 import type { AiProcessor } from '../ai/ai-processor.js';
-import type { DeliveryQueue } from '../delivery/queue.js';
 import type { StoredMedia } from './media-store.js';
-
-const LANGUAGE_ORDER: readonly { code: LanguageCode; order: 1 | 2 | 3 | 4 }[] = [
-  { code: 'ms', order: 1 }, { code: 'en', order: 2 }, { code: 'zh-CN', order: 3 }, { code: 'ta', order: 4 }
-];
 
 export type IngestionResult = Readonly<{
   accepted: boolean;
-  reason?: 'out_of_scope' | 'self_echo' | 'unsupported' | 'duplicate';
+  reason?: 'out_of_scope' | 'self_echo' | 'unsupported' | 'duplicate' | 'queue_full';
   message: NormalizedInboundMessage;
   context?: AssembledContext;
   announcementId?: string;
@@ -29,14 +25,12 @@ export type IngestionResult = Readonly<{
 export interface AnnouncementPipelineOptions {
   contextMaxMessages: number;
   contextWindowSeconds: number;
-  destinationGroups: Readonly<Record<LanguageCode, string>>;
   sources: SourceMessageRepository;
   announcements: AnnouncementRepository;
-  deliveryJobs: DeliveryJobRepository;
   database: DatabaseClient;
   translations?: TranslationRepository;
   aiProcessor?: AiProcessor;
-  deliveryQueue?: DeliveryQueue;
+  onAnnouncementReady: (announcement: AnnouncementReadyPayload) => void;
   onTracer?: (announcementId: string, tracer: PipelineTracer) => void;
 }
 
@@ -50,22 +44,59 @@ export class AnnouncementPipeline {
   }
 
   async recoverInterrupted(olderThanIso: string): Promise<number> {
-    if (!this.options.aiProcessor || !this.options.deliveryQueue) return 0;
     let recovered = 0;
     for (const announcement of this.options.announcements.findInterrupted(olderThanIso)) {
       const source = this.options.sources.findById(announcement.primarySourceMessageId);
-      if (!source || source.messageKind === 'IMAGE_ONLY') {
+      if (!source) {
         this.options.announcements.updateOutcome(announcement.id, {
           classification: 'announcement',
           evaluationScore: announcement.evaluationScore,
           status: 'held_validation_failed'
         });
+        console.warn('[INGESTION_RECOVERY_SOURCE_MISSING]', { announcementId: announcement.id });
         continue;
       }
       const tracer = new PipelineTracer({
         messageId: source.messageId,
         waSourceSentTimestampMs: source.timestampMs
       });
+      if (source.messageKind === 'IMAGE_ONLY') {
+        if (!source.mediaLocalPath || !(await isAvailableMediaFile(source.mediaLocalPath))) {
+          this.options.announcements.updateOutcome(announcement.id, {
+            classification: 'announcement',
+            evaluationScore: announcement.evaluationScore,
+            status: 'held_validation_failed'
+          });
+          console.warn('[IMAGE_ONLY_RECOVERY_MEDIA_MISSING]', {
+            announcementId: announcement.id,
+            errorCode: 'MEDIA_FILE_UNAVAILABLE'
+          });
+          continue;
+        }
+        const mediaMimeType = source.mediaMimeType ?? 'application/octet-stream';
+        this.options.onAnnouncementReady({
+          announcement: {
+            id: announcement.id,
+            primarySourceMessageId: source.id,
+            sourceTimestampMs: source.timestampMs,
+            classification: 'announcement',
+            evaluationScore: 10,
+            status: 'processing',
+            payloadType: 'IMAGE_ONLY',
+            mediaLocalPath: source.mediaLocalPath,
+            mediaMimeType
+          },
+          sources: [{ sourceMessageId: source.id, role: 'primary' }],
+          translations: [],
+          mediaLocalPath: source.mediaLocalPath,
+          mediaMimeType,
+          tracer
+        });
+        this.options.onTracer?.(announcement.id, tracer);
+        recovered += 1;
+        continue;
+      }
+      if (!this.options.aiProcessor) continue;
       let aiResult;
       try {
         aiResult = await this.options.aiProcessor.process({
@@ -115,7 +146,7 @@ export class AnnouncementPipeline {
         ta: aiResult.response.Tamil,
         'zh-CN': aiResult.response.Mandarin
       } as const;
-      this.options.deliveryQueue.persistAnnouncement({
+      this.options.onAnnouncementReady({
         announcement: {
           id: announcement.id,
           primarySourceMessageId: source.id,
@@ -153,7 +184,7 @@ export class AnnouncementPipeline {
     });
     const context = this.context.assemble(message, gate.source, tracer);
     if (message.kind !== 'IMAGE_ONLY') {
-      if (!this.options.aiProcessor || !this.options.deliveryQueue) {
+      if (!this.options.aiProcessor) {
         return { accepted: true, message, context };
       }
       const payloadType = message.kind === 'TEXT' || message.kind === 'IMAGE_CAPTION'
@@ -216,7 +247,7 @@ export class AnnouncementPipeline {
         'zh-CN': aiResult.response.Mandarin
       } as const;
       const mediaLocalPath = gate.media?.localPath ?? null;
-      const queued = this.options.deliveryQueue.persistAnnouncement({
+      this.options.onAnnouncementReady({
         announcement: {
           id: announcementId,
           primarySourceMessageId: gate.source.id,
@@ -246,8 +277,8 @@ export class AnnouncementPipeline {
         mediaMimeType: gate.media?.mimeType ?? message.media?.mimeType ?? null,
         tracer
       });
-      this.options.onTracer?.(queued.announcementId, tracer);
-      return { accepted: true, message, context, announcementId: queued.announcementId };
+      this.options.onTracer?.(announcementId, tracer);
+      return { accepted: true, message, context, announcementId };
     }
 
     if (!gate.media?.localPath) throw new Error(`Image-only message ${message.messageId} was not persisted`);
@@ -328,23 +359,37 @@ export class AnnouncementPipeline {
     tracer: PipelineTracer
   ): string {
     const announcementId = deterministicId('announcement', source.id);
-    tracer.startCheckpoint('CP07_QUEUE_PERSIST');
-    const announcement = this.options.database.transaction(() => {
-      const created = this.options.announcements.createWithSources({
-        id: announcementId, primarySourceMessageId: source.id, sourceTimestampMs: message.timestampMs,
-        classification: 'announcement', evaluationScore: 10, status: 'queued', payloadType: 'IMAGE_ONLY',
-        mediaLocalPath: media.localPath, mediaMimeType: message.media?.mimeType ?? 'application/octet-stream'
-      }, [{ sourceMessageId: source.id, role: 'primary' }]);
-      this.options.deliveryJobs.insertAtomic(LANGUAGE_ORDER.map(({ code, order }) => ({
-        id: newId(), announcementId, announcementSeq: created.announcementSeq, sourceTimestampMs: message.timestampMs,
-        languageCode: code, languageOrder: order, targetGroupJid: this.options.destinationGroups[code],
-        payloadType: 'IMAGE_ONLY', mediaLocalPath: media.localPath,
-        mediaMimeType: message.media?.mimeType ?? 'application/octet-stream',
-        idempotencyKey: `${announcementId}:${code}:${this.options.destinationGroups[code]}`
-      })));
-      return created.id;
+    const mediaMimeType = message.media?.mimeType ?? 'application/octet-stream';
+    this.options.onAnnouncementReady({
+      announcement: {
+        id: announcementId,
+        primarySourceMessageId: source.id,
+        sourceTimestampMs: message.timestampMs,
+        classification: 'announcement',
+        evaluationScore: 10,
+        status: 'processing',
+        payloadType: 'IMAGE_ONLY',
+        mediaLocalPath: media.localPath,
+        mediaMimeType
+      },
+      sources: [{ sourceMessageId: source.id, role: 'primary' }],
+      translations: [],
+      mediaLocalPath: media.localPath,
+      mediaMimeType,
+      tracer
     });
-    tracer.endCheckpoint('CP07_QUEUE_PERSIST', { jobs: 4, announcementId });
-    return announcement;
+    return announcementId;
+  }
+}
+
+async function isAvailableMediaFile(path: string): Promise<boolean> {
+  try {
+    const file = await stat(path);
+    return file.isFile() && file.size > 0;
+  } catch (error) {
+    if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT') {
+      return false;
+    }
+    throw error;
   }
 }

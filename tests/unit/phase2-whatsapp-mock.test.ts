@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { WhatsAppAmbiguousTimeoutError, WhatsAppInvalidInputError, WhatsAppPermanentError, WhatsAppTransientError } from '../../src/whatsapp/errors.js';
+import { WhatsAppAmbiguousTimeoutError, WhatsAppPermanentError, WhatsAppTransientError } from '../../src/whatsapp/errors.js';
 import { MockWhatsAppAdapter } from '../../src/whatsapp/mock-adapter.js';
 import { normalizeUpsert } from '../../src/whatsapp/event-normalizer.js';
 import { summarizeGroupMetadata } from '../../src/whatsapp/group-metadata.js';
@@ -35,9 +35,17 @@ describe('Phase 2 WhatsApp transport and mock adapter', () => {
     expect(messages[0].timestampMs).toBe(1794227520000);
   });
 
-  it('rejects image metadata or buffers above the configured media limit', () => {
-    expect(() => normalizeUpsert(fixture('04_image_with_caption_event.json'), { 'fixture-04': Buffer.alloc(1025) }, { maxMediaBytes: 1024 }))
-      .toThrow(WhatsAppInvalidInputError);
+  it('warns and skips image metadata or buffers above the configured media limit', () => {
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const oversizedImage = fixture('04_image_with_caption_event.json');
+    expect(normalizeUpsert(oversizedImage, { 'fixture-04': Buffer.alloc(1025) }, { maxMediaBytes: 1024 })).toEqual([]);
+    expect(normalizeUpsert(oversizedImage, {}, { maxMediaBytes: 32 })).toEqual([]);
+    expect(warning).toHaveBeenCalledTimes(2);
+    expect(warning).toHaveBeenCalledWith(
+      expect.stringContaining('MEDIA_SIZE_EXCEEDED'),
+      expect.objectContaining({ errorCode: 'MediaSizeExceededError' })
+    );
+    warning.mockRestore();
   });
 
   it('does not classify empty extended text as TEXT', () => {

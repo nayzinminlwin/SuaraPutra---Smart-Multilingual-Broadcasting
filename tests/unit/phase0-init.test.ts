@@ -22,9 +22,13 @@ describe('Phase 0 initialization', () => {
     expect(config.MAX_CONCURRENT_INGESTIONS).toBe(1);
     expect(config.MAX_MEDIA_BYTES).toBe(10485760);
     expect(config.DATA_RETENTION_DAYS).toBe(14);
+    expect(config.MAX_INGESTION_QUEUE_SIZE).toBe(100);
+    expect(config.CONTENT_DEDUP_WINDOW_SECONDS).toBe(60);
     expect(getSafeConfig(config)).not.toHaveProperty('AI_API_KEY');
     expect(EnvConfigSchema.safeParse({ ...validEnvironment, WHATSAPP_SOURCE_GROUP_JID: 'not-a-group' }).success).toBe(false);
     expect(EnvConfigSchema.safeParse({ ...validEnvironment, MAX_CONCURRENT_INGESTIONS: 2 }).success).toBe(false);
+    expect(EnvConfigSchema.safeParse({ ...validEnvironment, MAX_INGESTION_QUEUE_SIZE: 0 }).success).toBe(false);
+    expect(EnvConfigSchema.safeParse({ ...validEnvironment, CONTENT_DEDUP_WINDOW_SECONDS: -1 }).success).toBe(false);
   });
 
   it('maps all four canonical languages to static configured groups', () => {

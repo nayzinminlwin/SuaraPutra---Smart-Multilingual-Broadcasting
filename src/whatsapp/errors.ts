@@ -38,3 +38,10 @@ export class WhatsAppInvalidInputError extends WhatsAppError {
     this.name = 'WhatsAppInvalidInputError';
   }
 }
+
+export class MediaSizeExceededError extends WhatsAppError {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, 'invalid', options);
+    this.name = 'MediaSizeExceededError';
+  }
+}

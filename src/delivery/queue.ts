@@ -1,8 +1,6 @@
 import type { LanguageCode } from '../config/groups.js';
-import type { PipelineTracer } from '../observability/telemetry.js';
-import type {
-  AnnouncementInput, DeliveryJob, SourceLinkRole, TranslationInput
-} from '../shared/types.js';
+import type { AnnouncementReadyPayload } from '../shared/announcement-ready.js';
+import type { DeliveryJob, DeliveryStatus } from '../shared/types.js';
 import type { DatabaseClient } from '../database/client.js';
 import { AnnouncementRepository } from '../database/repositories/announcement.repo.js';
 import { DeliveryJobRepository } from '../database/repositories/delivery-job.repo.js';
@@ -12,14 +10,7 @@ import type { DeliveryAttemptTracker } from './attempt-tracker.js';
 import type { DeliveryEventLogger } from './event-logger.js';
 import { validateDeliveryTranslations } from './announcement-validator.js';
 
-export type QueueAnnouncementInput = Readonly<{
-  announcement: AnnouncementInput;
-  sources: ReadonlyArray<{ sourceMessageId: string; role: SourceLinkRole }>;
-  translations: ReadonlyArray<Pick<TranslationInput, 'id' | 'languageCode' | 'content' | 'validationStatus' | 'validationErrorsJson'>>;
-  mediaLocalPath?: string | null;
-  mediaMimeType?: string | null;
-  tracer?: PipelineTracer;
-}>;
+export type QueueAnnouncementInput = AnnouncementReadyPayload;
 
 export type DeliveryQueueServices = Readonly<{
   eventLogger: DeliveryEventLogger;
@@ -122,6 +113,21 @@ export class DeliveryQueue {
       status === 'uncertain' || status === 'failed_permanent' ? 'WARN' : 'INFO',
       { errorCode: code }
     );
+  }
+
+  resolveUncertain(jobId: string, actualStatus: Extract<DeliveryStatus, 'sent' | 'failed_permanent'>): DeliveryJob {
+    return this.database.transaction(() => {
+      const job = this.jobs.resolveUncertain(jobId, actualStatus);
+      this.services.eventLogger.logJobStateChanged(
+        jobId,
+        'uncertain',
+        actualStatus,
+        actualStatus === 'sent' ? 'INFO' : 'WARN',
+        { resolution: 'manual' }
+      );
+      this.services.attemptTracker.reconcileAnnouncementStatus(jobId);
+      return job;
+    });
   }
 
   recoverOrphanedJobs(): number {

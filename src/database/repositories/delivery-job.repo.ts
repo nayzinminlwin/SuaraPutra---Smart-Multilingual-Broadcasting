@@ -146,6 +146,35 @@ export class DeliveryJobRepository {
     `, [status, code, message, nextAttemptAt ?? null], ['sending']);
   }
 
+  resolveUncertain(
+    id: string,
+    actualStatus: Extract<DeliveryStatus, 'sent' | 'failed_permanent'>
+  ): DeliveryJob {
+    if (actualStatus !== 'sent' && actualStatus !== 'failed_permanent') {
+      throw new Error(`Invalid uncertain delivery resolution status: ${actualStatus}`);
+    }
+    const result = this.client.prepare(`
+      UPDATE delivery_jobs
+      SET status = ?,
+          sent_at = CASE
+            WHEN ? = 'sent' THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            ELSE sent_at
+          END,
+          lease_owner = NULL,
+          lease_expires_at = NULL,
+          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+      WHERE id = ? AND status = 'uncertain'
+    `).run(actualStatus, actualStatus, id);
+    if (result.changes !== 1) {
+      const existing = this.findById(id);
+      if (!existing) throw new Error(`Delivery job not found: ${id}`);
+      throw new Error(`Delivery job is not uncertain: ${id}`);
+    }
+    const resolved = this.findById(id);
+    if (!resolved) throw new Error(`Resolved delivery job could not be read: ${id}`);
+    return resolved;
+  }
+
   recoverExpiredSending(): number {
     return this.client.prepare(`
       UPDATE delivery_jobs SET status = 'uncertain', last_error_code = 'LEASE_EXPIRED_CRASH',
