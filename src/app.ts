@@ -238,6 +238,8 @@ export class SuaraPutraApplication {
       const processor = dependencies.aiProcessor ?? new AiProcessor({
         provider,
         scoreThreshold: this.config.ANNOUNCEMENT_SCORE_THRESHOLD,
+        rateLimitRpm: this.config.AI_RATE_LIMIT_RPM,
+        logger,
         announcements,
         eventLogs: events
       });

@@ -57,7 +57,7 @@
   * **Code-Switched / Blended Posts** (e.g., *"Hari ini, we will open registration..."*): The blended text is processed as a unified whole and translated naturally into all 4 target languages.
   * **Polished Multi-Version Separated Posts** (e.g., complete English + divider + complete Malay): Existing language versions are **separated and placed verbatim** into their respective fields without re-translating; only the missing target languages (`Tamil` and `Mandarin`) are generated.
 * **Security & Prompt Safety Invariants:**
-  * Message contents are wrapped in `<untrusted_whatsapp_content>` tags and treated strictly as passive, untrusted data — never system instructions.
+  * Message contents and bounded context are JSON-encoded inside `<user_context>` tags and treated strictly as passive, untrusted data — never system instructions.
   * Model output must **never** determine destination group JIDs, alter routing rules, or modify system settings.
 
 ---

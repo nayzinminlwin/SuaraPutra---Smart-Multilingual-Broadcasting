@@ -406,4 +406,62 @@ describe('Phase 3 ingestion pipeline', () => {
       'SELECT COUNT(*) AS count FROM delivery_jobs WHERE announcement_id = ?'
     ).get('recovery-announcement')).toEqual({ count: 4 });
   });
+
+  it('rate limits AI calls while recovering interrupted announcements', async () => {
+    const calls: string[] = [];
+    const waits: number[] = [];
+    let now = 0;
+    const processor = new AiProcessor({
+      provider: new MockModelProvider([(request: ModelGenerateRequest) => {
+        calls.push(request.id);
+        return {
+          id: request.id,
+          score: 8,
+          English: 'English notice https://upm.edu.my/notice',
+          Malay: 'Notis https://upm.edu.my/notice',
+          Tamil: 'அறிவிப்பு https://upm.edu.my/notice',
+          Mandarin: '通知 https://upm.edu.my/notice'
+        };
+      }]),
+      rateLimitRpm: 10,
+      now: () => now,
+      sleep: async milliseconds => {
+        waits.push(milliseconds);
+        now += milliseconds;
+      }
+    });
+    const { ingestor, sources, announcements, client } = createIngestor(processor);
+    for (let index = 0; index < 11; index += 1) {
+      const sourceId = `recovery-rate-source-${index}`;
+      const announcementId = `recovery-rate-announcement-${index}`;
+      const source = sources.insert({
+        id: sourceId,
+        chatJid: sourceJid,
+        messageId: sourceId,
+        senderJid: 'person@s.whatsapp.net',
+        timestampMs: 1794227520000 + index,
+        messageKind: 'TEXT',
+        textContent: 'Notice https://upm.edu.my/notice',
+        contentHash: `recovery-rate-hash-${index}`,
+        rawPayloadJson: '{}'
+      });
+      announcements.createWithSources({
+        id: announcementId,
+        primarySourceMessageId: source.id,
+        sourceTimestampMs: source.timestampMs,
+        classification: 'announcement',
+        evaluationScore: 0,
+        status: 'processing',
+        payloadType: 'TEXT'
+      }, [{ sourceMessageId: source.id, role: 'primary' }]);
+      client.database.prepare(
+        "UPDATE announcements SET updated_at = '2000-01-01T00:00:00.000Z' WHERE id = ?"
+      ).run(announcementId);
+    }
+
+    await expect(ingestor.recoverInterrupted('2020-01-01T00:00:00.000Z')).resolves.toBe(11);
+
+    expect(calls).toHaveLength(11);
+    expect(waits).toEqual([6000]);
+  });
 });

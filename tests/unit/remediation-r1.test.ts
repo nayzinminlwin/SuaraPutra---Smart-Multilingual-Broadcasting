@@ -51,6 +51,7 @@ describe('remediation R1 foundation fixes', () => {
       AI_PROVIDER: 'mock',
       AI_MODEL: 'test-model',
       AI_API_KEY: 'test-key',
+      AI_RATE_LIMIT_RPM: 10,
       ANNOUNCEMENT_SCORE_THRESHOLD: 4,
       CONTEXT_MAX_MESSAGES: 5,
       CONTEXT_WINDOW_SECONDS: 300,

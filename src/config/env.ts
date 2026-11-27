@@ -33,6 +33,7 @@ export const EnvConfigSchema = z.object({
   AI_PROVIDER: z.enum(['gemini', 'mock']).default('gemini'),
   AI_MODEL: z.string().default('gemini-3.8-flash'),
   AI_API_KEY: z.string().min(1, 'AI_API_KEY is required when AI_PROVIDER=gemini'),
+  AI_RATE_LIMIT_RPM: z.coerce.number().int().min(1).max(600).default(10),
   ANNOUNCEMENT_SCORE_THRESHOLD: z.coerce.number().min(1.0).max(10.0).default(4.0),
   CONTEXT_MAX_MESSAGES: z.coerce.number().int().min(0).max(15).default(5),
   CONTEXT_WINDOW_SECONDS: z.coerce.number().int().min(10).max(3600).default(300),

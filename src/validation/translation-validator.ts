@@ -32,7 +32,7 @@ export class TranslationValidator {
       for (const url of urls) {
         for (const language of LANGUAGE_FIELDS) {
           if (!response[language]?.includes(url)) {
-            errors.push(`${language} is missing URL ${url}`);
+            errors.push(`${language} is missing a source URL`);
           }
         }
       }

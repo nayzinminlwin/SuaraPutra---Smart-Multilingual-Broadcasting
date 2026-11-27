@@ -54,6 +54,7 @@ describe('remediation R2 dependency injection and config contracts', () => {
       AI_PROVIDER: 'mock',
       AI_MODEL: 'test-model',
       AI_API_KEY: 'test-key-not-for-logs',
+      AI_RATE_LIMIT_RPM: 10,
       ANNOUNCEMENT_SCORE_THRESHOLD: 4,
       CONTEXT_MAX_MESSAGES: 5,
       CONTEXT_WINDOW_SECONDS: 300,

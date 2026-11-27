@@ -1,19 +1,24 @@
 import { TranslationResponseSchema, type TranslationResponse } from './schemas/translation.schema.js';
 import {
   buildTranslationPrompt,
-  type TranslationPromptInput,
-  type TranslationPromptType
+  TRANSLATION_SYSTEM_INSTRUCTIONS,
+  type TranslationPromptInput
 } from './prompts/translation.prompt.js';
 import {
+  InvalidModelOutputError,
   isTransientModelError,
+  transientStatus,
   type IModelProvider,
-  type ModelGenerateRequest
+  type ModelGenerateRequest,
+  type ModelGenerateResult,
+  type ModelTokenUsage
 } from './model-provider.js';
 import { TranslationValidator, type TranslationValidationResult } from '../validation/translation-validator.js';
 import { PipelineTracer } from '../observability/telemetry.js';
 import type { AnnouncementRepository } from '../database/repositories/announcement.repo.js';
 import type { EventLogRepository } from '../database/repositories/event-log.repo.js';
 import { normalizeWhatsAppText } from './whatsapp-format.js';
+import { AiRequestRateLimiter } from './rate-limiter.js';
 
 export interface AiProcessInput extends TranslationPromptInput {
   sourceText?: string;
@@ -32,24 +37,65 @@ export interface AiProcessResult {
   validationAttempts: number;
 }
 
+export interface AiUsageLogger {
+  info(bindings: Record<string, unknown>, message: string): void;
+}
+
 export interface AiProcessorOptions {
   provider: IModelProvider;
   validator?: TranslationValidator;
   scoreThreshold?: number;
+  maxAttempts?: number;
+  baseBackoffMs?: number;
+  maxBackoffMs?: number;
+  jitterMs?: number;
+  maxValidationRetries?: number;
+  rateLimitRpm?: number;
   sleep?: (milliseconds: number) => Promise<void>;
+  now?: () => number;
+  random?: () => number;
+  logger?: AiUsageLogger;
   announcements?: AnnouncementRepository;
   eventLogs?: EventLogRepository;
 }
 
+const DEFAULT_MAX_ATTEMPTS = 3;
+const DEFAULT_BASE_BACKOFF_MS = 1000;
+const DEFAULT_MAX_BACKOFF_MS = 30_000;
+const DEFAULT_JITTER_MS = 250;
+const DEFAULT_MAX_VALIDATION_RETRIES = 2;
+const DEFAULT_RATE_LIMIT_RPM = 10;
+
 export class AiProcessor {
   private readonly validator: TranslationValidator;
   private readonly scoreThreshold: number;
+  private readonly maxAttempts: number;
+  private readonly baseBackoffMs: number;
+  private readonly maxBackoffMs: number;
+  private readonly jitterMs: number;
+  private readonly maxValidationRetries: number;
   private readonly sleep: (milliseconds: number) => Promise<void>;
+  private readonly random: () => number;
+  private readonly rateLimiter: AiRequestRateLimiter;
 
   constructor(private readonly options: AiProcessorOptions) {
     this.validator = options.validator ?? new TranslationValidator();
     this.scoreThreshold = options.scoreThreshold ?? 4;
+    this.maxAttempts = positiveInteger(options.maxAttempts, DEFAULT_MAX_ATTEMPTS, 'maxAttempts');
+    this.baseBackoffMs = nonNegativeInteger(options.baseBackoffMs, DEFAULT_BASE_BACKOFF_MS, 'baseBackoffMs');
+    this.maxBackoffMs = nonNegativeInteger(options.maxBackoffMs, DEFAULT_MAX_BACKOFF_MS, 'maxBackoffMs');
+    this.jitterMs = nonNegativeInteger(options.jitterMs, DEFAULT_JITTER_MS, 'jitterMs');
+    this.maxValidationRetries = nonNegativeInteger(
+      options.maxValidationRetries,
+      DEFAULT_MAX_VALIDATION_RETRIES,
+      'maxValidationRetries'
+    );
     this.sleep = options.sleep ?? ((milliseconds) => new Promise(resolve => setTimeout(resolve, milliseconds)));
+    this.random = options.random ?? Math.random;
+    this.rateLimiter = new AiRequestRateLimiter(options.rateLimitRpm ?? DEFAULT_RATE_LIMIT_RPM, {
+      now: options.now,
+      sleep: this.sleep
+    });
   }
 
   async process(input: AiProcessInput): Promise<AiProcessResult> {
@@ -58,143 +104,195 @@ export class AiProcessor {
       messageId: input.id,
       waSourceSentTimestampMs: Date.now()
     });
-    const prompt = buildTranslationPrompt(input);
-    let providerResult: { value: unknown; attempts: number };
+    const firstRequest = this.requestFor(input, buildTranslationPrompt(input));
+    let generated: GeneratedResponse;
     try {
-      providerResult = await this.generateWithRetry(
-        { prompt, id: input.id, type: input.type, content: input.content },
-        tracer
-      );
+      generated = await this.generateWithRetry(firstRequest, tracer, input);
     } catch (error) {
       this.recordProviderFailure(input, error);
       throw error;
     }
+
     let response: TranslationResponse;
     try {
-      response = this.parseResponse(providerResult.value);
+      response = this.normalizeResponse(generated.result.response);
       this.assertResponseContract(input, response);
     } catch (error) {
       this.recordProviderFailure(input, error);
       throw error;
     }
 
+    let totalAttempts = generated.attempts;
     const shouldTranslate = input.type === 'TEXT CAPTION FROM IMAGE' || response.score >= this.scoreThreshold;
     if (!shouldTranslate) {
       if (response.English !== null || response.Malay !== null || response.Tamil !== null || response.Mandarin !== null) {
         throw new Error('Low-scoring response must contain null language fields');
       }
       this.logEvent('AI_IGNORED', input, { score: response.score });
-      return { response, status: 'ignored', validation: null, attempts: providerResult.attempts, validationAttempts: 0 };
+      return { response, status: 'ignored', validation: null, attempts: totalAttempts, validationAttempts: 0 };
     }
 
-    let validation = this.validator.validate(input.sourceText ?? input.content, response, tracer);
-    if (validation.valid) {
-      this.logEvent('AI_TRANSLATED', input, { score: response.score });
-      return { response, status: 'translated', validation, attempts: providerResult.attempts, validationAttempts: 1 };
+    let validationAttempts = 1;
+    let validation = this.validateSource(input, response, tracer);
+    while (!validation.valid && validationAttempts <= this.maxValidationRetries) {
+      console.warn('[WARN] [CP06_VALIDATION:RETRY]', {
+        id: input.id,
+        retry: validationAttempts,
+        maxRetries: this.maxValidationRetries,
+        errors: validation.errors
+      });
+      const retryPrompt = buildTranslationPrompt({
+        ...input,
+        otherAttributes: [
+          input.otherAttributes ?? '',
+          `Previous validation errors: ${validation.errors.join('; ')}. Regenerate and preserve every source URL exactly.`
+        ].filter(Boolean).join('\n')
+      });
+      let regenerated: GeneratedResponse;
+      try {
+        regenerated = await this.generateWithRetry(this.requestFor(input, retryPrompt, validation.errors), tracer, input);
+      } catch (error) {
+        this.recordProviderFailure(input, error);
+        throw error;
+      }
+      totalAttempts += regenerated.attempts;
+      let regeneratedResponse = regenerated.result.response;
+      try {
+        regeneratedResponse = this.normalizeResponse(regenerated.result.response);
+        this.assertResponseContract(input, regeneratedResponse, true);
+      } catch (error) {
+        const contractErrors = [safeErrorName(error)];
+        console.error('[ERROR] [CP05_AI_PROCESS:FAILED]', { id: input.id, errors: contractErrors });
+        this.markHeld(input, contractErrors);
+        return {
+          response: regeneratedResponse,
+          status: 'held_validation_failed',
+          validation: { valid: false, errors: contractErrors, durationUs: 0 },
+          attempts: totalAttempts,
+          validationAttempts: validationAttempts + 1
+        };
+      }
+      response = regeneratedResponse;
+      validationAttempts += 1;
+      validation = this.validateSource(input, response, tracer);
     }
 
-    console.warn('[WARN] [CP06_VALIDATION:RETRY]', { id: input.id, errors: validation.errors });
-    const retryPrompt = buildTranslationPrompt({
-      ...input,
-      otherAttributes: [
-        input.otherAttributes ?? '',
-        `Previous validation errors: ${validation.errors.join('; ')}. Regenerate and preserve every source URL exactly.`
-      ].filter(Boolean).join('\n')
-    });
-    let regenerated: { value: unknown; attempts: number };
-    try {
-      regenerated = await this.generateWithRetry(
-        { prompt: retryPrompt, id: input.id, type: input.type, content: input.content, validationFeedback: validation.errors },
-        tracer
-      );
-    } catch (error) {
-      this.recordProviderFailure(input, error);
-      throw error;
-    }
-    let regeneratedResponse: TranslationResponse;
-    try {
-      regeneratedResponse = this.parseResponse(regenerated.value);
-    } catch (error) {
-      const contractErrors = [error instanceof Error ? error.message : 'Invalid regenerated AI response'];
-      console.error('[ERROR] [CP05_AI_PROCESS:FAILED]', { id: input.id, errors: contractErrors });
-      this.markHeld(input, contractErrors);
-      throw error;
-    }
-    try {
-      this.assertResponseContract(input, regeneratedResponse, true);
-    } catch (error) {
-      const contractErrors = [error instanceof Error ? error.message : 'Invalid regenerated AI response'];
-      console.error('[ERROR] [CP05_AI_PROCESS:FAILED]', { id: input.id, errors: contractErrors });
-      this.markHeld(input, contractErrors);
-      return {
-        response: regeneratedResponse,
-        status: 'held_validation_failed',
-        validation: { valid: false, errors: contractErrors, durationUs: 0 },
-        attempts: providerResult.attempts + regenerated.attempts,
-        validationAttempts: 2
-      };
-    }
-    validation = this.validator.validate(input.sourceText ?? input.content, regeneratedResponse, tracer);
     if (validation.valid) {
-      this.logEvent('AI_TRANSLATED', input, { score: regeneratedResponse.score, validationRetry: true });
+      this.logEvent('AI_TRANSLATED', input, {
+        score: response.score,
+        validationRetries: validationAttempts - 1
+      });
       return {
-        response: regeneratedResponse,
+        response,
         status: 'translated',
         validation,
-        attempts: providerResult.attempts + regenerated.attempts,
-        validationAttempts: 2
+        attempts: totalAttempts,
+        validationAttempts
       };
     }
 
     console.error('[ERROR] [CP05_AI_PROCESS:FAILED]', { id: input.id, errors: validation.errors });
     this.markHeld(input, validation.errors);
     return {
-      response: regeneratedResponse,
+      response,
       status: 'held_validation_failed',
       validation,
-      attempts: providerResult.attempts + regenerated.attempts,
-      validationAttempts: 2
+      attempts: totalAttempts,
+      validationAttempts
     };
   }
 
   private async generateWithRetry(
     request: ModelGenerateRequest,
-    tracer: PipelineTracer
-  ): Promise<{ value: unknown; attempts: number }> {
+    tracer: PipelineTracer,
+    input: AiProcessInput
+  ): Promise<GeneratedResponse> {
     let attempts = 0;
-    while (attempts < 3) {
+    while (attempts < this.maxAttempts) {
       attempts += 1;
       tracer.startCheckpoint('CP05_AI_PROCESS');
       try {
-        const value = await this.options.provider.generate(request);
-        tracer.endCheckpoint('CP05_AI_PROCESS', { attempt: attempts });
-        return { value, attempts };
+        await this.rateLimiter.waitForSlot();
       } catch (error) {
+        tracer.endCheckpoint('CP05_AI_PROCESS', { attempt: attempts, failed: true, errorCode: 'RATE_LIMITER_ERROR' });
+        throw error;
+      }
+
+      let result: ModelGenerateResult;
+      try {
+        result = await this.options.provider.generate(request);
+      } catch (error) {
+        if (error instanceof InvalidModelOutputError) {
+          try {
+            this.recordTokenUsage(input, error.usage, attempts);
+          } catch (usageError) {
+            tracer.endCheckpoint('CP05_AI_PROCESS', {
+              attempt: attempts,
+              failed: true,
+              errorCode: 'TOKEN_USAGE_PERSISTENCE_ERROR'
+            });
+            throw usageError;
+          }
+        }
         const transient = isTransientModelError(error);
         tracer.endCheckpoint('CP05_AI_PROCESS', {
           attempt: attempts,
           failed: true,
           errorCode: transient ? 'TRANSIENT_PROVIDER_ERROR' : 'PROVIDER_ERROR'
         });
-        if (!transient || attempts >= 3) {
+        if (!transient || attempts >= this.maxAttempts) {
           throw error;
         }
-        const backoffMs = attempts === 1 ? 1000 : 2000;
+        const exponentialMs = Math.min(this.maxBackoffMs, this.baseBackoffMs * 2 ** (attempts - 1));
+        const randomValue = this.random();
+        if (!Number.isFinite(randomValue) || randomValue < 0 || randomValue >= 1) {
+          throw new RangeError('Retry random source must return a number in [0, 1)');
+        }
+        const backoffMs = exponentialMs + Math.floor(randomValue * (this.jitterMs + 1));
         console.warn('[WARN] [CP05_AI_PROCESS:RETRY]', {
           attempt: attempts,
-          maxAttempts: 3,
+          maxAttempts: this.maxAttempts,
           backoffMs,
-          reason: error instanceof Error ? error.message : 'provider error'
+          errorCode: safeErrorName(error),
+          status: transientStatus(error)
         });
         await this.sleep(backoffMs);
+        continue;
       }
+
+      try {
+        this.recordTokenUsage(input, result.usage, attempts);
+      } catch (error) {
+        tracer.endCheckpoint('CP05_AI_PROCESS', {
+          attempt: attempts,
+          failed: true,
+          errorCode: 'TOKEN_USAGE_PERSISTENCE_ERROR'
+        });
+        throw error;
+      }
+      tracer.endCheckpoint('CP05_AI_PROCESS', { attempt: attempts });
+      return { result, attempts };
     }
     throw new Error('AI provider retry loop terminated unexpectedly');
   }
 
-  private parseResponse(value: unknown): TranslationResponse {
-    const candidate = typeof value === 'string' ? JSON.parse(value) as unknown : value;
-    const parsed = TranslationResponseSchema.safeParse(candidate);
+  private requestFor(
+    input: AiProcessInput,
+    prompt: string,
+    validationFeedback?: readonly string[]
+  ): ModelGenerateRequest {
+    return {
+      systemInstruction: TRANSLATION_SYSTEM_INSTRUCTIONS,
+      prompt,
+      id: input.id,
+      type: input.type,
+      content: input.content,
+      validationFeedback
+    };
+  }
+
+  private normalizeResponse(response: TranslationResponse): TranslationResponse {
+    const parsed = TranslationResponseSchema.safeParse(response);
     if (!parsed.success) throw new Error(`Invalid AI response: ${parsed.error.message}`);
     return {
       ...parsed.data,
@@ -203,6 +301,18 @@ export class AiProcessor {
       Tamil: parsed.data.Tamil === null ? null : normalizeWhatsAppText(parsed.data.Tamil),
       Mandarin: parsed.data.Mandarin === null ? null : normalizeWhatsAppText(parsed.data.Mandarin)
     };
+  }
+
+  private validateSource(
+    input: AiProcessInput,
+    response: TranslationResponse,
+    tracer: PipelineTracer
+  ): TranslationValidationResult {
+    return this.validator.validate(
+      normalizeWhatsAppText(input.sourceText ?? input.content),
+      response,
+      tracer
+    );
   }
 
   private assertResponseContract(
@@ -223,6 +333,30 @@ export class AiProcessor {
       [response.English, response.Malay, response.Tamil, response.Mandarin].some(value => value !== null)) {
       throw new Error('Low-scoring TEXT-MESSAGE response must contain null language fields');
     }
+  }
+
+  private recordTokenUsage(input: AiProcessInput, usage: ModelTokenUsage | null, attempt: number): void {
+    if (usage === null) return;
+    const requestUsage = {
+      promptTokenCount: usage.promptTokenCount,
+      candidatesTokenCount: usage.candidatesTokenCount,
+      totalTokenCount: usage.totalTokenCount
+    };
+    const relatedEntityType = input.announcementId ? 'announcement' : 'source_message';
+    const relatedEntityId = input.announcementId ?? input.id;
+    this.options.eventLogs?.appendAiTokenUsage({
+      relatedEntityType,
+      relatedEntityId,
+      attempt,
+      usage: requestUsage
+    });
+    this.options.logger?.info({
+      eventType: 'AI_TOKEN_USAGE',
+      relatedEntityType,
+      relatedEntityId,
+      attempt,
+      ...requestUsage
+    }, 'AI_TOKEN_USAGE');
   }
 
   private logEvent(eventType: string, input: AiProcessInput, details: Record<string, unknown>): void {
@@ -246,8 +380,38 @@ export class AiProcessor {
   }
 
   private recordProviderFailure(input: AiProcessInput, error: unknown): void {
-    const reason = error instanceof Error ? error.message : 'provider error';
-    console.error('[ERROR] [CP05_AI_PROCESS:FAILED]', { id: input.id, reason });
-    this.markHeld(input, [reason]);
+    const errorCode = safeErrorName(error);
+    const status = transientStatus(error);
+    console.error('[ERROR] [CP05_AI_PROCESS:FAILED]', {
+      id: input.id,
+      errorCode,
+      status
+    });
+    this.markHeld(input, [status === undefined ? errorCode : `${errorCode} (HTTP ${status})`]);
   }
+}
+
+interface GeneratedResponse {
+  result: Awaited<ReturnType<IModelProvider['generate']>>;
+  attempts: number;
+}
+
+function positiveInteger(value: number | undefined, defaultValue: number, name: string): number {
+  const resolved = value ?? defaultValue;
+  if (!Number.isInteger(resolved) || resolved < 1) {
+    throw new RangeError(`${name} must be a positive integer`);
+  }
+  return resolved;
+}
+
+function nonNegativeInteger(value: number | undefined, defaultValue: number, name: string): number {
+  const resolved = value ?? defaultValue;
+  if (!Number.isInteger(resolved) || resolved < 0) {
+    throw new RangeError(`${name} must be a non-negative integer`);
+  }
+  return resolved;
+}
+
+function safeErrorName(error: unknown): string {
+  return error instanceof Error ? error.name : 'UnknownError';
 }

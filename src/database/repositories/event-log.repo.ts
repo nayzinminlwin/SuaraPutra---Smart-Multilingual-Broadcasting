@@ -9,6 +9,19 @@ export interface EventLogInput {
   details: Readonly<Record<string, unknown>>;
 }
 
+export interface AiTokenCounts {
+  promptTokenCount: number | null;
+  candidatesTokenCount: number | null;
+  totalTokenCount: number | null;
+}
+
+export interface AiTokenUsageInput {
+  relatedEntityType: string;
+  relatedEntityId: string;
+  attempt: number;
+  usage: AiTokenCounts;
+}
+
 export class EventLogRepository {
   constructor(private readonly client: DatabaseClient) {}
 
@@ -23,4 +36,87 @@ export class EventLogRepository {
     );
     return Number(result.lastInsertRowid);
   }
+
+  appendAiTokenUsage(input: AiTokenUsageInput): number {
+    const now = new Date();
+    const startOfDay = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+    const startIso = startOfDay.toISOString();
+    const endIso = new Date(startOfDay.getTime() + 24 * 60 * 60 * 1000).toISOString();
+
+    return this.client.transaction(() => {
+      const previous = this.client.prepare(`
+        SELECT details_json FROM event_logs
+        WHERE event_type = ? AND created_at >= ? AND created_at < ?
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1
+      `).get('AI_TOKEN_USAGE', startIso, endIso) as { details_json: string } | undefined;
+      const previousDaily = previous ? readDailyUsage(previous.details_json) : zeroDailyTokenCounts();
+      const dailyUsage = addTokenCounts(previousDaily, input.usage);
+      return this.append({
+        eventType: 'AI_TOKEN_USAGE',
+        relatedEntityType: input.relatedEntityType,
+        relatedEntityId: input.relatedEntityId,
+        level: 'INFO',
+        details: {
+          attempt: input.attempt,
+          requestUsage: input.usage,
+          dailyUsage
+        }
+      });
+    });
+  }
+}
+
+interface DailyTokenCounts {
+  promptTokenCount: number;
+  candidatesTokenCount: number;
+  totalTokenCount: number;
+}
+
+function readDailyUsage(detailsJson: string): DailyTokenCounts {
+  let value: unknown;
+  try {
+    value = JSON.parse(detailsJson) as unknown;
+  } catch (error) {
+    throw new Error('Cannot accumulate AI token usage from malformed event details', { cause: error });
+  }
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new Error('Cannot accumulate AI token usage from event without daily totals');
+  }
+  const details = value as Record<string, unknown>;
+  const dailyUsage = details.dailyUsage;
+  if (typeof dailyUsage !== 'object' || dailyUsage === null || Array.isArray(dailyUsage)) {
+    throw new Error('Cannot accumulate AI token usage from invalid daily totals');
+  }
+  const counts = dailyUsage as Record<string, unknown>;
+  return {
+    promptTokenCount: readTokenCount(counts.promptTokenCount),
+    candidatesTokenCount: readTokenCount(counts.candidatesTokenCount),
+    totalTokenCount: readTokenCount(counts.totalTokenCount)
+  };
+}
+
+function readTokenCount(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new Error('Cannot accumulate AI token usage from invalid token counts');
+  }
+  return value;
+}
+
+function zeroDailyTokenCounts(): DailyTokenCounts {
+  return { promptTokenCount: 0, candidatesTokenCount: 0, totalTokenCount: 0 };
+}
+
+function addTokenCounts(previous: DailyTokenCounts, current: AiTokenCounts): DailyTokenCounts {
+  return {
+    promptTokenCount: addTokenCount(previous.promptTokenCount, current.promptTokenCount),
+    candidatesTokenCount: addTokenCount(previous.candidatesTokenCount, current.candidatesTokenCount),
+    totalTokenCount: addTokenCount(previous.totalTokenCount, current.totalTokenCount)
+  };
+}
+
+function addTokenCount(previous: number, current: number | null): number {
+  const total = previous + (current ?? 0);
+  if (!Number.isSafeInteger(total)) throw new RangeError('Daily AI token usage exceeds the safe integer range');
+  return total;
 }

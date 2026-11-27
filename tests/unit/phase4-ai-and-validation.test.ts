@@ -142,7 +142,7 @@ describe('Phase 4 AI processor and validation', () => {
     warn.mockRestore();
   });
 
-  it('performs one validation regeneration and holds a second invalid response', async () => {
+  it('performs the configured validation regenerations and holds repeated invalid output', async () => {
     const id = 'validation-failure';
     const invalid = translated(id, 'Announcement without the source link');
     const provider = new MockModelProvider([invalid, invalid]);
@@ -152,7 +152,8 @@ describe('Phase 4 AI processor and validation', () => {
     });
 
     expect(result.status).toBe('held_validation_failed');
-    expect(result.validationAttempts).toBe(2);
+    expect(result.validationAttempts).toBe(3);
+    expect(provider.requests).toHaveLength(3);
     expect(error.mock.calls.some(([value]) => String(value).includes('CP05_AI_PROCESS:FAILED'))).toBe(true);
     error.mockRestore();
   });

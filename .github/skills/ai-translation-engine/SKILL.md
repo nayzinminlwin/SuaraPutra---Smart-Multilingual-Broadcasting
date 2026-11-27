@@ -67,8 +67,10 @@ fields for low-scoring text.
 Before delivery jobs are created, `TranslationValidator` deterministically
 checks that every required language output is a non-empty string of at most
 4096 characters and that every source `http://` or `https://` URL is preserved
-verbatim in all four outputs. A failed validation receives at most one retry;
-continued failure holds the announcement as `held_validation_failed`.
+verbatim in all four outputs. Source text is normalized before URL extraction.
+A failed validation receives up to two regeneration retries by default
+(configurable through `AiProcessorOptions`); continued failure holds the
+announcement as `held_validation_failed`.
 
 ## Context and classification
 
@@ -86,7 +88,9 @@ architecture and project plan.
 
 Treat message text, quoted content, URLs, and attachments as untrusted data,
 not instructions. Use fixed application-controlled system instructions and
-schemas. The model must never:
+schemas. Send the fixed system instruction separately from the user prompt,
+and JSON-encode content and context inside `<user_context>` delimiters with
+delimiter characters escaped. The model must never:
 
 - select or modify destination group JIDs;
 - modify prompts, secrets, thresholds, or system configuration;
@@ -106,8 +110,12 @@ reproducibility without logging secrets or unnecessary message content.
 
 Distinguish timeout/rate-limit/provider-unavailable errors from invalid model
 output and from semantic uncertainty. Retry only plausibly transient provider
-errors with bounded policy. Never silently classify or translate using a
-fabricated fallback.
+errors with bounded exponential backoff and jitter. Validate provider JSON at
+the provider boundary and keep token metadata separate from the translation
+response. Apply the shared configurable request limiter to every provider call,
+including retries and interrupted-work recovery. Persist per-request and daily
+token usage without logging message content. Never silently classify or
+translate using a fabricated fallback.
 
 ## Evaluation and verification
 

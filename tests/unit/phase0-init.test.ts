@@ -17,6 +17,7 @@ describe('Phase 0 initialization', () => {
   it('validates required environment and keeps secrets out of safe config', () => {
     const config = parseEnv(validEnvironment);
     expect(config.AI_MODEL).toBe('gemini-3.8-flash');
+    expect(config.AI_RATE_LIMIT_RPM).toBe(10);
     expect(config.ANNOUNCEMENT_SCORE_THRESHOLD).toBe(4);
     expect(config.MAX_CONCURRENT_INGESTIONS).toBe(1);
     expect(config.MAX_MEDIA_BYTES).toBe(10485760);
