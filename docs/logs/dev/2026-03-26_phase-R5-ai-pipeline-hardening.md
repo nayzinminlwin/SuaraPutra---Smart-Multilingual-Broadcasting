@@ -3,7 +3,7 @@
 **Date and time:** 2026-03-26 15:48
 **Agent:** Backend developer
 **Moderator:** Not specified
-**Status:** Work in Progress — implementation and verification complete; phase commit pending
+**Status:** Complete — implementation, verification, documentation, and phase commit complete
 
 ## 1. Objective
 
@@ -155,7 +155,7 @@ npm audit --omit=dev --json
 
 ## 9. Commit and Documentation
 
-**Commit:** Pending phase commit; hash to be recorded in the R5 closeout.
+**Commit:** `fb27e7b` — `feat(ai): harden translation pipeline`
 **Related documentation:** [Architecture](../../architecture.md),
 [project plan](../../project-plan.md),
 [R1–R8 phase audits](../../audits/remediation-phase-audits.md)

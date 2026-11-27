@@ -1,7 +1,7 @@
 # Remediation Phase Audit Log (R1–R8)
 
 **Review date:** 2026-03-26
-**Reviewed through:** `dev` R5 implementation; phase commit pending
+**Reviewed through:** `dev` R5 implementation, commit `fb27e7b`
 **Document status:** Ongoing; R1–R5 recorded, with R6–R8 to be appended after their audits.
 **Review type:** Consolidated implementation review from this development session; this is not an independent QA sign-off.
 
