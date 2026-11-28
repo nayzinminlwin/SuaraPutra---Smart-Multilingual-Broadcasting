@@ -2,6 +2,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import pino from 'pino';
 import { DatabaseClient } from '../../src/database/client.js';
 import { MigrationRunner } from '../../src/database/migrator.js';
 import { AnnouncementRepository } from '../../src/database/repositories/announcement.repo.js';
@@ -24,6 +25,7 @@ import { IngestionGatekeeper } from '../../src/ingestion/gatekeeper.js';
 import { normalizeUpsert } from '../../src/whatsapp/event-normalizer.js';
 import { deterministicId, sha256Hex } from '../../src/shared/crypto.js';
 import type { NormalizedInboundMessage } from '../../src/whatsapp/adapter.js';
+import type { AppLogger } from '../../src/observability/logger.js';
 
 const sourceJid = '120000000001@g.us';
 const additionalSourceJid = '120000000006@g.us';
@@ -48,7 +50,8 @@ describe('Phase 3 ingestion pipeline', () => {
     aiProcessor?: AiProcessor,
     botJidProvider?: () => string | string[] | null,
     sourceGroupJids: readonly string[] = [sourceJid],
-    maxIngestionQueueSize = 100
+    maxIngestionQueueSize = 100,
+    logger?: AppLogger
   ) {
     const directory = mkdtempSync(join(tmpdir(), 'suaraputra-phase3-'));
     const client = new DatabaseClient(join(directory, 'test.sqlite'));
@@ -85,6 +88,7 @@ describe('Phase 3 ingestion pipeline', () => {
       announcements,
       database: client,
       aiProcessor,
+      logger,
       onAnnouncementReady: (announcement: Parameters<typeof queue.persistAnnouncement>[0]) => {
         queue.persistAnnouncement(announcement);
       },
@@ -191,8 +195,9 @@ describe('Phase 3 ingestion pipeline', () => {
   });
 
   it('skips an oversized image with a warning and continues the upsert batch', () => {
-    const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const logger = pino({ level: 'silent' });
+    const warning = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const error = vi.spyOn(logger, 'error').mockImplementation(() => undefined);
     const messages = normalizeUpsert({
       type: 'notify',
       messages: [
@@ -207,12 +212,12 @@ describe('Phase 3 ingestion pipeline', () => {
           message: { conversation: 'Synthetic follow-up' }
         }
       ]
-    }, {}, { maxMediaBytes: 1024 });
+    }, {}, { maxMediaBytes: 1024, logger });
 
     expect(messages.map(message => message.messageId)).toEqual(['following-text']);
     expect(warning).toHaveBeenCalledWith(
-      expect.stringContaining('MEDIA_SIZE_EXCEEDED'),
-      expect.objectContaining({ messageId: 'oversized-image', errorCode: 'MediaSizeExceededError' })
+      expect.objectContaining({ messageId: 'oversized-image', errorCode: 'MediaSizeExceededError' }),
+      'Inbound media exceeded configured size limit'
     );
     expect(error).not.toHaveBeenCalled();
     warning.mockRestore();
@@ -327,8 +332,15 @@ describe('Phase 3 ingestion pipeline', () => {
           Mandarin: '排队通知'
         };
       }]);
-    const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    const { ingestor } = createIngestor(new AiProcessor({ provider, sleep: async () => undefined }), undefined, [sourceJid], 2);
+    const logger = pino({ level: 'silent' });
+    const warning = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const { ingestor } = createIngestor(
+      new AiProcessor({ provider, sleep: async () => undefined }),
+      undefined,
+      [sourceJid],
+      2,
+      logger
+    );
 
     const active = ingestor.enqueue(textMessage('backpressure-active', 1000, 'Active notice'));
     await firstStarted;
@@ -338,11 +350,11 @@ describe('Phase 3 ingestion pipeline', () => {
 
     expect(rejected).toMatchObject({ accepted: false, reason: 'queue_full' });
     expect(rejected.message.media).toBeNull();
-    expect(warning).toHaveBeenCalledWith('[INGESTION_BACKPRESSURE]', {
+    expect(warning).toHaveBeenCalledWith({
       messageId: 'backpressure-rejected',
       queueDepth: 2,
       maxQueueSize: 2
-    });
+    }, 'Ingestion queue is full; inbound message rejected');
 
     releaseFirst?.();
     const completed = await Promise.all([active, queuedOne, queuedTwo]);
@@ -557,7 +569,9 @@ describe('Phase 3 ingestion pipeline', () => {
   });
 
   it('requeues recoverable IMAGE_ONLY work and holds it when its media file is missing', async () => {
-    const harness = createIngestor();
+    const logger = pino({ level: 'silent' });
+    const warning = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const harness = createIngestor(undefined, undefined, [sourceJid], 100, logger);
     const mediaStore = new MediaStore(join(harness.directory, 'media'), 1024);
     const stored = await mediaStore.save('recover-image-only', 'image/jpeg', Buffer.from('synthetic image'));
 
@@ -592,8 +606,6 @@ describe('Phase 3 ingestion pipeline', () => {
 
     insertInterruptedImage('recover-image-only', stored.localPath);
     insertInterruptedImage('missing-image-only', join(harness.directory, 'media', 'missing.jpg'));
-    const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-
     await expect(harness.ingestor.recoverInterrupted('2020-01-01T00:00:00.000Z')).resolves.toBe(1);
 
     expect(harness.client.database.prepare(
@@ -608,10 +620,10 @@ describe('Phase 3 ingestion pipeline', () => {
     expect(harness.client.database.prepare(
       'SELECT COUNT(*) AS count FROM delivery_jobs WHERE announcement_id = ?'
     ).get('missing-image-only')).toEqual({ count: 0 });
-    expect(warning).toHaveBeenCalledWith('[IMAGE_ONLY_RECOVERY_MEDIA_MISSING]', {
+    expect(warning).toHaveBeenCalledWith({
       announcementId: 'missing-image-only',
       errorCode: 'MEDIA_FILE_UNAVAILABLE'
-    });
+    }, 'Interrupted image announcement media is unavailable');
     warning.mockRestore();
   });
 

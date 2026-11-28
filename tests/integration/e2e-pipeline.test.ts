@@ -2,6 +2,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import pino from 'pino';
 import { createApplication } from '../../src/app.js';
 import { MockModelProvider } from '../../src/ai/model-provider.js';
 import { MockWhatsAppAdapter } from '../../src/whatsapp/mock-adapter.js';
@@ -223,10 +224,11 @@ describe('Phase 6 end-to-end pipeline', () => {
     const directory = mkdtempSync(join(tmpdir(), 'suaraputra-e2e-05-'));
     directories.push(directory);
     const model = new MockModelProvider([validResponse]);
-    const adapter = new MockWhatsAppAdapter();
-    const app = createApplication({ config: config(directory), adapter, modelProvider: model, startDeliveryLoop: false });
+    const logger = pino({ level: 'silent' });
+    const adapter = new MockWhatsAppAdapter({ logger });
+    const app = createApplication({ config: config(directory), adapter, modelProvider: model, startDeliveryLoop: false, logger });
     applications.push(app);
-    const summaryLog = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const summaryLog = vi.spyOn(logger, 'info').mockImplementation(() => undefined);
     try {
       await app.start();
       await adapter.injectSyntheticUpsert(textUpsert('journey', 1, 'Journey https://upm.edu.my/journey'));
@@ -245,8 +247,8 @@ describe('Phase 6 end-to-end pipeline', () => {
       ]));
       expect(app.getPipelineTracer(announcement.id)).toBeUndefined();
       expect(summaryLog).toHaveBeenCalledWith(
-        expect.stringContaining('[JOURNEY_SUMMARY]'),
-        expect.objectContaining({ totalPipelineUs: expect.any(Number) })
+        expect.objectContaining({ totalPipelineUs: expect.any(Number) }),
+        'Pipeline journey completed'
       );
     } finally {
       summaryLog.mockRestore();
@@ -331,5 +333,26 @@ describe('Phase 6 end-to-end pipeline', () => {
     await Promise.all([inbound, stopping]);
     expect(adapter.disconnectCompleted).toBe(true);
     expect(app.database.database.open).toBe(false);
+  });
+
+  it('E2E-08 leaves SQLite open when an active dispatch cannot drain', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'suaraputra-e2e-08-'));
+    directories.push(directory);
+    const app = createApplication({
+      config: config(directory),
+      adapter: new MockWhatsAppAdapter(),
+      modelProvider: new MockModelProvider([validResponse]),
+      startDeliveryLoop: false
+    });
+    await app.start();
+    vi.spyOn(app.dispatcher, 'stopAndDrain').mockResolvedValue(false);
+
+    try {
+      await expect(app.stop()).rejects.toThrow('Delivery dispatch did not drain');
+      expect(app.database.database.prepare('SELECT 1 AS alive').get()).toEqual({ alive: 1 });
+    } finally {
+      await app.adapter.disconnect();
+      app.database.close();
+    }
   });
 });

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import pino from 'pino';
 import { EnvConfigSchema, getSafeConfig, parseEnv } from '../../src/config/env.js';
 import { getGroupRouting, getSourceGroupJids } from '../../src/config/groups.js';
 import { TARGET_LANGUAGES } from '../../src/config/languages.js';
@@ -50,16 +51,21 @@ describe('Phase 0 initialization', () => {
   });
 
   it('records microsecond checkpoints and computes the E2E wall duration', () => {
-    const output = vi.spyOn(console, 'log').mockImplementation(() => undefined);
-    const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const logger = pino({ level: 'silent' });
+    const output = vi.spyOn(logger, 'info').mockImplementation(() => undefined);
+    const warning = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const trace = vi.spyOn(logger, 'debug').mockImplementation(() => undefined);
     const tracer = new PipelineTracer({
       traceId: 'test-trace',
       messageId: 'message-1',
-      waSourceSentTimestampMs: 1000
+      waSourceSentTimestampMs: 1000,
+      logger
     });
-    for (const checkpointName of PIPELINE_CHECKPOINTS) {
+    for (const [index, checkpointName] of PIPELINE_CHECKPOINTS.entries()) {
       tracer.startCheckpoint(checkpointName);
-      tracer.endCheckpoint(checkpointName);
+      tracer.endCheckpoint(checkpointName, index === 0
+        ? { traceId: 'spoofed-trace', checkpoint: 'spoofed-checkpoint', durationUs: -1 }
+        : undefined);
     }
     tracer.logRetryOrWarning('CP05_AI_PROCESS', 1, 3, 'HTTP_503_UNAVAILABLE', 1000);
     const checkpoint = tracer.checkpoints[0];
@@ -67,9 +73,26 @@ describe('Phase 0 initialization', () => {
     expect(checkpoint.durationUs).toBeGreaterThanOrEqual(0);
     expect(summary.totalE2eWallMs).toBe(250);
     expect(tracer.checkpoints.map(({ name }) => name)).toEqual([...PIPELINE_CHECKPOINTS]);
-    expect(output).toHaveBeenCalledWith(expect.stringContaining('[JOURNEY_SUMMARY]'), expect.anything());
-    expect(warning).toHaveBeenCalledWith(expect.stringContaining('[CP05_AI_PROCESS:RETRY]'));
+    expect(output).toHaveBeenCalledWith(
+      expect.objectContaining({ traceId: 'test-trace', totalE2eWallMs: 250 }),
+      'Pipeline journey completed'
+    );
+    expect(warning).toHaveBeenCalledWith(expect.objectContaining({
+      traceId: 'test-trace',
+      checkpoint: 'CP05_AI_PROCESS',
+      errorCode: 'HTTP_503_UNAVAILABLE'
+    }), 'Pipeline operation scheduled for retry');
+    expect(trace).toHaveBeenCalled();
+    expect(trace).toHaveBeenCalledWith(
+      expect.objectContaining({
+        traceId: 'test-trace',
+        checkpoint: PIPELINE_CHECKPOINTS[0],
+        durationUs: expect.any(Number)
+      }),
+      'Pipeline checkpoint completed'
+    );
     output.mockRestore();
     warning.mockRestore();
+    trace.mockRestore();
   });
 });

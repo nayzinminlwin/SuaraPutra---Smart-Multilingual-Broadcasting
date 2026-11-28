@@ -287,6 +287,25 @@ describe('Phase 5 delivery queue and dispatcher', () => {
     });
   });
 
+  it('sends an image with an empty persisted caption without a caption field', async () => {
+    const harness = createHarness();
+    const mediaPath = join(harness.directory, 'empty-caption.jpg');
+    writeFileSync(mediaPath, Buffer.from('synthetic image without a caption'));
+    persist(harness, announcement('empty-caption', 'source-empty-caption', 1000, 'IMAGE_CAPTION'), mediaPath);
+    harness.client.database.prepare(`
+      UPDATE delivery_jobs SET text_content = ''
+      WHERE announcement_id = 'empty-caption' AND language_code = 'ms'
+    `).run();
+
+    await createDispatcher(harness, { pacingMs: 0 }).dispatchOnce();
+
+    expect(harness.adapter.getSentMessages()[0]?.payload).toEqual({
+      type: 'IMAGE',
+      imageBuffer: Buffer.from('synthetic image without a caption'),
+      mimeType: 'image/jpeg'
+    });
+  });
+
   it('marks announcements completed or partially failed after all jobs are terminal', async () => {
     const complete = createHarness();
     persist(complete, announcement('complete', 'source-complete', 1000));

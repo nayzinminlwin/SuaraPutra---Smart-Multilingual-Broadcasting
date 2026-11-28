@@ -6,6 +6,7 @@ import { isSameWhatsAppIdentity } from '../whatsapp/adapter.js';
 import { PipelineTracer } from '../observability/telemetry.js';
 import { MessageDeduplicator } from './deduplicator.js';
 import { MediaStore, type StoredMedia } from './media-store.js';
+import { silentLogger, type AppLogger } from '../observability/logger.js';
 
 export interface IngestionGatekeeperOptions {
   sourceGroupJid?: string;
@@ -15,6 +16,7 @@ export interface IngestionGatekeeperOptions {
   botJidProvider?: string | string[] | null | (() => string | string[] | null);
   mediaStore: MediaStore;
   sources: SourceMessageRepository;
+  logger?: AppLogger;
 }
 
 export type GateResult =
@@ -37,11 +39,17 @@ export class IngestionGatekeeper {
   async evaluate(message: NormalizedInboundMessage): Promise<GateResult> {
     const tracer = message.tracer ?? new PipelineTracer({
       messageId: message.messageId,
-      waSourceSentTimestampMs: message.timestampMs
+      waSourceSentTimestampMs: message.timestampMs,
+      logger: this.options.logger
     });
     tracer.startCheckpoint('CP03_GATE_CHECKS');
     const gate = (passed: boolean, name: string): boolean => {
-      console.log(`[TRACE:${tracer.traceId}] [CP03_GATE_CHECKS] ${name}`, { passed });
+      (this.options.logger ?? silentLogger).debug({
+        traceId: tracer.traceId,
+        checkpoint: 'CP03_GATE_CHECKS',
+        gate: name,
+        passed
+      }, 'Ingestion gate evaluated');
       return passed;
     };
     if (!gate(this.sourceGroupJids.has(message.chatJid), 'GATE_1_SOURCE_GROUP')) {
@@ -83,7 +91,12 @@ export class IngestionGatekeeper {
       if (!message.media.buffer) throw new Error(`Image message ${message.messageId} has no media buffer`);
       media = await this.options.mediaStore.save(message.messageId, message.media.mimeType, message.media.buffer);
     }
-    console.log(`[TRACE:${tracer.traceId}] [CP03_GATE_CHECKS] GATE_5_MEDIA_PERSISTENCE`, { passed: true });
+    (this.options.logger ?? silentLogger).debug({
+      traceId: tracer.traceId,
+      checkpoint: 'CP03_GATE_CHECKS',
+      gate: 'GATE_5_MEDIA_PERSISTENCE',
+      passed: true
+    }, 'Ingestion gate evaluated');
     const source = this.options.sources.insert({
       id: deterministicId('source', message.chatJid, message.messageId),
       chatJid: message.chatJid, messageId: message.messageId, senderJid: message.senderJid,

@@ -612,18 +612,18 @@ npm run typecheck
 
 #### R7.2 Deliverables Checklist
 
-- [ ] All application `console.*` calls are replaced with Pino; no ESLint `no-console` rule is required.
-- [ ] Event-log details use an allowlist; raw validation/error text, group JIDs, and payloads are not persisted.
-- [ ] Shutdown stops dispatch, drains active sends, disconnects and drains inbound adapter callbacks, drains ingestion, then closes SQLite only after all work completes.
-- [ ] Successful shutdown exits with code 0; shutdown exceeding 30 seconds is forced with exit code 1.
-- [ ] `LANGUAGE_ORDER` has one definition in `src/config/languages.ts`.
-- [ ] Empty image captions are treated as `null`.
-- [ ] WhatsApp reconnection stops after 100 attempts.
-- [ ] Additive migration and `listFailedJobs()` / `requeue()` support only `failed_permanent` jobs without exposing message content or deleting attempt history; attempt sequence remains monotonic across retry-budget resets.
-- [ ] `assertResponseContract` has one coherent guard.
-- [ ] Documentation comments, fake `.env.example` values, and the R6-G operator-contract correction are completed.
-- [ ] Focused critical-path tests cover `recoverInterrupted()`, `reconcileAnnouncementStatus()`, and `recoverOrphanedJobs()`.
-- [ ] All tests pass: `npm test`.
+- [x] All application `console.*` calls are replaced with Pino; no ESLint `no-console` rule is required.
+- [x] Event-log details use an allowlist; raw validation/error text, group JIDs, and payloads are not persisted.
+- [x] Shutdown stops dispatch, drains active sends, disconnects and drains inbound adapter callbacks, drains ingestion, then closes SQLite only after all work completes.
+- [x] Successful shutdown exits with code 0; shutdown exceeding 30 seconds is forced with exit code 1.
+- [x] `LANGUAGE_ORDER` has one definition in `src/config/languages.ts`.
+- [x] Empty image captions are treated as `null`.
+- [x] WhatsApp reconnection stops after 100 attempts.
+- [x] Additive migration and `listFailedJobs()` / `requeue()` support only `failed_permanent` jobs without exposing message content or deleting attempt history; attempt sequence remains monotonic across retry-budget resets.
+- [x] `assertResponseContract` has one coherent guard.
+- [x] Documentation comments, fake `.env.example` values, and the R6-G operator-contract correction are completed.
+- [x] Focused critical-path tests cover `recoverInterrupted()`, `reconcileAnnouncementStatus()`, and `recoverOrphanedJobs()`.
+- [x] All tests pass: `npm test`.
 
 #### R7.3 Verification
 

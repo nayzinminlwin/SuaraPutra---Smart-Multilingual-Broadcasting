@@ -1,5 +1,6 @@
 import { MediaSizeExceededError, WhatsAppInvalidInputError } from './errors.js';
 import { PipelineTracer } from '../observability/telemetry.js';
+import { silentLogger, type AppLogger } from '../observability/logger.js';
 import { BufferJSON } from '@whiskeysockets/baileys';
 import { normalizeUserJid } from './adapter.js';
 import type { NormalizedInboundMessage, SupportedMessageKind } from './adapter.js';
@@ -9,6 +10,7 @@ type JsonRecord = Record<string, unknown>;
 export interface NormalizerOptions {
   maxMediaBytes: number;
   allowAppend?: boolean;
+  logger?: AppLogger;
 }
 
 const isRecord = (value: unknown): value is JsonRecord =>
@@ -149,7 +151,8 @@ export function normalizeUpsert(
     const messageId = isRecord(message.key) && typeof message.key.id === 'string' ? message.key.id : 'unknown';
     const tracer = new PipelineTracer({
       messageId,
-      waSourceSentTimestampMs: timestampMs(message.messageTimestamp)
+      waSourceSentTimestampMs: timestampMs(message.messageTimestamp),
+      logger: options.logger
     });
     tracer.startCheckpoint('CP01_INGEST_NORMALIZE');
     try {
@@ -160,16 +163,19 @@ export function normalizeUpsert(
       if (result) normalized.push({ ...result, tracer });
     } catch (error) {
       if (error instanceof MediaSizeExceededError) {
-        console.warn(`[WARN] [CP01_INGEST_NORMALIZE] MEDIA_SIZE_EXCEEDED`, {
+        (options.logger ?? silentLogger).warn({
           messageId,
-          errorCode: error.name
-        });
+          errorCode: error.name,
+          checkpoint: 'CP01_INGEST_NORMALIZE'
+        }, 'Inbound media exceeded configured size limit');
         continue;
       }
-      console.error(`[TRACE:${tracer.traceId}] [CP01_INGEST_NORMALIZE] FAILED`, {
+      (options.logger ?? silentLogger).error({
+        traceId: tracer.traceId,
+        checkpoint: 'CP01_INGEST_NORMALIZE',
         messageId,
-        error: error instanceof Error ? error.message : 'unknown error'
-      });
+        errorCode: error instanceof Error ? error.name : 'MESSAGE_NORMALIZATION_ERROR'
+      }, 'Inbound message normalization failed');
       throw error;
     }
   }

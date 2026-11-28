@@ -34,6 +34,19 @@ const SAFE_NUMBER_DETAIL_KEYS = new Set([
 ]);
 const SAFE_BOOLEAN_DETAIL_KEYS = new Set(['automaticRetry']);
 const SAFE_OBJECT_DETAIL_KEYS = new Set(['requestUsage', 'dailyUsage']);
+const SAFE_EVENT_STATES = new Set([
+  'pending', 'sending', 'retry_wait', 'sent', 'uncertain', 'failed_permanent',
+  'completed', 'partial_failure', 'ignored', 'not_announcement', 'held_validation_failed'
+]);
+const SAFE_DETAIL_VALUES: Readonly<Record<string, ReadonlySet<string>>> = {
+  decision: new Set(['retry_wait', 'uncertain', 'failed_permanent']),
+  failureKind: new Set(['transient', 'permanent', 'invalid', 'ambiguous']),
+  outcome: new Set(['none', 'uncertain', 'sent', 'failed_permanent']),
+  status: SAFE_EVENT_STATES,
+  from: SAFE_EVENT_STATES,
+  to: SAFE_EVENT_STATES,
+  resolution: new Set(['manual', 'manual_requeue'])
+};
 
 export class EventLogRepository {
   constructor(private readonly client: DatabaseClient) {}
@@ -101,7 +114,13 @@ function sanitizeEventDetail(key: string, value: unknown): unknown | undefined {
         ? value
         : undefined;
     }
-    return /^[A-Za-z0-9._:-]{1,128}$/.test(value) ? value : undefined;
+    if (key === 'outgoingMessageId') {
+      return /^[A-Za-z0-9_-]{1,128}$/.test(value) && /[A-Za-z]/.test(value) ? value : undefined;
+    }
+    if (key === 'errorCode') {
+      return /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(value) ? value : undefined;
+    }
+    return SAFE_DETAIL_VALUES[key]?.has(value) ? value : undefined;
   }
   if (SAFE_NUMBER_DETAIL_KEYS.has(key)) {
     return typeof value === 'number' && Number.isFinite(value) &&

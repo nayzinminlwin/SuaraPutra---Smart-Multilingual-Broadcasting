@@ -1,5 +1,6 @@
 import type { TranslationResponse } from '../ai/schemas/translation.schema.js';
 import type { PipelineTracer } from '../observability/telemetry.js';
+import { silentLogger, type AppLogger } from '../observability/logger.js';
 
 export interface TranslationValidationResult {
   valid: boolean;
@@ -11,6 +12,8 @@ const URL_PATTERN = /https?:\/\/[^\s<>"')\]]+/gi;
 const LANGUAGE_FIELDS = ['English', 'Malay', 'Tamil', 'Mandarin'] as const;
 
 export class TranslationValidator {
+  constructor(private readonly logger: AppLogger = silentLogger) {}
+
   validate(
     sourceText: string,
     response: TranslationResponse,
@@ -41,7 +44,7 @@ export class TranslationValidator {
     }
     const durationUs = Number((process.hrtime.bigint() - startedAt) / 1000n);
     if (tracer) tracer.endCheckpoint('CP06_VALIDATION', { valid: errors.length === 0, errorCount: errors.length });
-    else console.log(`[TRACE:validation] [CP06_VALIDATION] DONE (${durationUs} μs)`, { valid: errors.length === 0 });
+    else this.logger.debug({ checkpoint: 'CP06_VALIDATION', durationUs, valid: errors.length === 0 }, 'Translation validation completed');
     return { valid: errors.length === 0, errors, durationUs };
   }
 }

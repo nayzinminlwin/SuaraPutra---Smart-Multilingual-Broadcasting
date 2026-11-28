@@ -9,6 +9,7 @@ import { RetryPolicy } from './retry-policy.js';
 import { DeliveryQueue } from './queue.js';
 import type { DeliveryAttemptTracker } from './attempt-tracker.js';
 import type { DeliveryEventLogger } from './event-logger.js';
+import { silentLogger, type AppLogger } from '../observability/logger.js';
 
 type MediaCacheEntry = { path: string; buffer: Buffer };
 
@@ -22,6 +23,7 @@ export interface DispatcherOptions {
   retryPolicy?: RetryPolicy;
   readMedia?: (path: string) => Promise<Buffer>;
   tracerForJob?: (job: DeliveryJob) => PipelineTracer | undefined;
+  logger?: AppLogger;
 }
 
 export class DeliveryDispatcher {
@@ -52,6 +54,7 @@ export class DeliveryDispatcher {
   }
 
   async stopAndDrain(timeoutMs: number): Promise<boolean> {
+    // This dispatcher is permanently stopped; create a new instance to resume dispatching.
     this.stopping = true;
     const active = this.activeDispatchPromise;
     if (!active) return true;
@@ -116,7 +119,11 @@ export class DeliveryDispatcher {
       const errorCode = error instanceof Error ? error.name : 'DELIVERY_ERROR';
       tracer?.recordCheckpointFailure('CP08_MSG_RECONSTRUCT', errorCode, { jobId: job.id });
       tracer?.recordCheckpointFailure(dispatchCheckpoint, errorCode, { jobId: job.id });
-      if (tracer) console.error(`[TRACE:${tracer.traceId}] dispatch failed`, { jobId: job.id });
+      (this.options.logger ?? silentLogger).error({
+        ...(tracer ? { traceId: tracer.traceId } : {}),
+        jobId: job.id,
+        errorCode
+      }, 'Delivery dispatch failed');
       const decision = this.retryPolicy.decide(job, error);
       this.options.eventLogger.logRetryDecision(job, decision, attempt?.id);
       if (decision.status === 'retry_wait') {
@@ -163,10 +170,10 @@ export class DeliveryDispatcher {
       try {
         tracer?.finalizeJourney(Date.parse(acknowledgedAtIso));
       } catch (error) {
-        console.error('[DELIVERY_JOURNEY_FINALIZATION_FAILED]', {
+        (this.options.logger ?? silentLogger).error({
           jobId: job.id,
           errorCode: error instanceof Error ? error.name : 'JOURNEY_FINALIZATION_ERROR'
-        });
+        }, 'Delivery journey finalization failed');
         throw error;
       }
     }
@@ -199,7 +206,7 @@ export class DeliveryDispatcher {
     if (!job.mediaLocalPath || !job.mediaMimeType) {
       throw new Error(`Delivery job ${job.id} has incomplete media payload`);
     }
-    if (job.textContent != null && (job.textContent.trim().length === 0 || job.textContent.length > 4096)) {
+    if (job.textContent != null && job.textContent.trim().length > 0 && job.textContent.length > 4096) {
       throw new DeliveryValidationError(`Delivery job ${job.id} has invalid caption content`);
     }
     let entry = this.mediaCache.get(job.announcementId);
@@ -214,7 +221,7 @@ export class DeliveryDispatcher {
         type: 'IMAGE',
         imageBuffer: entry.buffer,
         mimeType: job.mediaMimeType,
-        ...(job.textContent ? { caption: job.textContent } : {})
+        ...(job.textContent?.trim() ? { caption: job.textContent } : {})
       },
       mediaCache
     };

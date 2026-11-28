@@ -13,6 +13,8 @@ import { ContextAssembler, type AssembledContext } from './context-assembler.js'
 import type { GateResult } from './gatekeeper.js';
 import type { AiProcessor } from '../ai/ai-processor.js';
 import type { StoredMedia } from './media-store.js';
+import { silentLogger, type AppLogger } from '../observability/logger.js';
+import { LANGUAGE_ORDER } from '../config/languages.js';
 
 export type IngestionResult = Readonly<{
   accepted: boolean;
@@ -32,6 +34,7 @@ export interface AnnouncementPipelineOptions {
   aiProcessor?: AiProcessor;
   onAnnouncementReady: (announcement: AnnouncementReadyPayload) => void;
   onTracer?: (announcementId: string, tracer: PipelineTracer) => void;
+  logger?: AppLogger;
 }
 
 export class AnnouncementPipeline {
@@ -39,7 +42,12 @@ export class AnnouncementPipeline {
   private readonly translations: TranslationRepository;
 
   constructor(private readonly options: AnnouncementPipelineOptions) {
-    this.context = new ContextAssembler(options.sources, options.contextMaxMessages, options.contextWindowSeconds);
+    this.context = new ContextAssembler(
+      options.sources,
+      options.contextMaxMessages,
+      options.contextWindowSeconds,
+      options.logger
+    );
     this.translations = options.translations ?? new TranslationRepository(options.database);
   }
 
@@ -53,12 +61,16 @@ export class AnnouncementPipeline {
           evaluationScore: announcement.evaluationScore,
           status: 'held_validation_failed'
         });
-        console.warn('[INGESTION_RECOVERY_SOURCE_MISSING]', { announcementId: announcement.id });
+        (this.options.logger ?? silentLogger).warn({
+          announcementId: announcement.id,
+          errorCode: 'RECOVERY_SOURCE_MISSING'
+        }, 'Interrupted announcement source is missing');
         continue;
       }
       const tracer = new PipelineTracer({
         messageId: source.messageId,
-        waSourceSentTimestampMs: source.timestampMs
+        waSourceSentTimestampMs: source.timestampMs,
+        logger: this.options.logger
       });
       if (source.messageKind === 'IMAGE_ONLY') {
         if (!source.mediaLocalPath || !(await isAvailableMediaFile(source.mediaLocalPath))) {
@@ -67,10 +79,10 @@ export class AnnouncementPipeline {
             evaluationScore: announcement.evaluationScore,
             status: 'held_validation_failed'
           });
-          console.warn('[IMAGE_ONLY_RECOVERY_MEDIA_MISSING]', {
+          (this.options.logger ?? silentLogger).warn({
             announcementId: announcement.id,
             errorCode: 'MEDIA_FILE_UNAVAILABLE'
-          });
+          }, 'Interrupted image announcement media is unavailable');
           continue;
         }
         const mediaMimeType = source.mediaMimeType ?? 'application/octet-stream';
@@ -113,10 +125,10 @@ export class AnnouncementPipeline {
           evaluationScore: announcement.evaluationScore,
           status: 'held_validation_failed'
         });
-        console.error('[AI_RECOVERY_FAILED]', {
+        (this.options.logger ?? silentLogger).error({
           announcementId: announcement.id,
           errorCode: error instanceof Error ? error.name : 'AI_RECOVERY_ERROR'
-        });
+        }, 'Interrupted announcement AI recovery failed');
         continue;
       }
       if (aiResult.status === 'ignored') {
@@ -160,7 +172,8 @@ export class AnnouncementPipeline {
           rawAiResponseJson: JSON.stringify(aiResult.response)
         },
         sources: [{ sourceMessageId: source.id, role: 'primary' }],
-        translations: (Object.entries(fields) as Array<[LanguageCode, string | null]>).map(([languageCode, content]) => {
+        translations: LANGUAGE_ORDER.map(({ code: languageCode }) => {
+          const content = fields[languageCode];
           if (!content) throw new Error(`AI recovery response did not contain ${languageCode}`);
           return { id: newId(), languageCode, content, validationStatus: 'passed' as const };
         }),
@@ -180,7 +193,8 @@ export class AnnouncementPipeline {
   ): Promise<IngestionResult> {
     const tracer = message.tracer ?? new PipelineTracer({
       messageId: message.messageId,
-      waSourceSentTimestampMs: message.timestampMs
+      waSourceSentTimestampMs: message.timestampMs,
+      logger: this.options.logger
     });
     const context = this.context.assemble(message, gate.source, tracer);
     if (message.kind !== 'IMAGE_ONLY') {
@@ -210,7 +224,7 @@ export class AnnouncementPipeline {
           announcementId,
           tracer
         });
-      } catch {
+      } catch (error) {
         this.options.announcements.updateOutcome(announcementId, {
           classification: 'announcement',
           evaluationScore: 0,
@@ -264,7 +278,8 @@ export class AnnouncementPipeline {
           sourceMessageId,
           role: sourceMessageId === gate.source.id ? 'primary' as const : 'window_context' as const
         })),
-        translations: (Object.entries(fields) as Array<[LanguageCode, string | null]>).map(([languageCode, content]) => {
+        translations: LANGUAGE_ORDER.map(({ code: languageCode }) => {
+          const content = fields[languageCode];
           if (!content) throw new Error(`AI response did not contain translation for ${languageCode}`);
           return {
             id: newId(),

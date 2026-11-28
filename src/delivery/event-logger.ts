@@ -1,9 +1,13 @@
 import type { EventLogRepository } from '../database/repositories/event-log.repo.js';
 import type { DeliveryJob, EventLevel } from '../shared/types.js';
 import type { RetryDecision } from './retry-policy.js';
+import { silentLogger, type AppLogger } from '../observability/logger.js';
 
 export class DeliveryEventLogger {
-  constructor(private readonly events: Pick<EventLogRepository, 'append'>) {}
+  constructor(
+    private readonly events: Pick<EventLogRepository, 'append'>,
+    private readonly logger: AppLogger = silentLogger
+  ) {}
 
   logJobClaimed(job: DeliveryJob, workerId: string): void {
     this.events.append({
@@ -141,12 +145,12 @@ export class DeliveryEventLogger {
     error: unknown
   ): void {
     const errorCode = error instanceof Error ? error.name : 'POST_SEND_PERSISTENCE_ERROR';
-    console.error('[DELIVERY_POST_SEND_PERSISTENCE_FAILED]', {
+    this.logger.error({
       jobId,
       attemptId,
       outgoingMessageId,
       errorCode
-    });
+    }, 'Delivery send succeeded but persistence failed');
     try {
       this.events.append({
         eventType: 'DELIVERY_POST_SEND_PERSISTENCE_FAILED',
@@ -161,17 +165,17 @@ export class DeliveryEventLogger {
         }
       });
     } catch (eventError) {
-      console.error('[DELIVERY_POST_SEND_PERSISTENCE_EVENT_FAILED]', {
+      this.logger.error({
         jobId,
         attemptId,
         errorCode: eventError instanceof Error ? eventError.name : 'EVENT_LOG_ERROR'
-      });
+      }, 'Failed to persist delivery post-send failure event');
     }
   }
 
   logRecoveryFailure(error: unknown): void {
     const errorCode = error instanceof Error ? error.name : 'RECOVERY_ERROR';
-    console.error('[DELIVERY_RECOVERY_FAILED]', { errorCode });
+    this.logger.error({ errorCode }, 'Delivery recovery failed');
     this.events.append({
       eventType: 'DELIVERY_RECOVERY_FAILED',
       level: 'CRITICAL',

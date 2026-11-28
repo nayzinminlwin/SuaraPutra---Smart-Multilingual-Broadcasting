@@ -429,6 +429,8 @@ Once Gates 1–5 pass, the message is atomically inserted into `source_messages`
 - For `IMAGE_CAPTION`: $\text{SHA256}(\text{fileSha256Hex} \mathbin{\Vert} \text{":"} \mathbin{\Vert} \text{normalizeWhitespace}(\text{caption}))$
 - For `IMAGE_ONLY`: $\text{SHA256}(\text{fileSha256Hex})$
 
+This full SHA-256 content hash is distinct from deterministic application IDs, which use a 32-hex-character (128-bit) SHA-256 prefix to keep identifiers compact. At the expected scale of thousands of announcements, the birthday-bound collision scale is about $2^{64}$ generated IDs, so the truncated identifier remains sufficient.
+
 After processing and, for AI paths, validation, ingestion emits an `AnnouncementReadyPayload` through `onAnnouncementReady`; application composition (`src/app.ts`) connects that callback to `DeliveryQueue.persistAnnouncement`. Ingestion itself does not import delivery modules.
 
 ### 4.2 Three-Path Media & Message Routing (With Pre-AI Durable Announcement State)
@@ -870,6 +872,7 @@ stateDiagram-v2
 ### 7.3 Exponential Backoff, Single-Read Media Cache & Inter-Job Pacing
 1. **Retry Backoff Formula (for `retry_wait`):**
    $$\text{backoffSeconds}(\text{attempt}) = \min\left(300,\ 5 \times 2^{\text{attempt} - 1}\right) + \text{random}(0, 3)$$
+   - `claimNext()` increments `job.attempts` before `RetryPolicy` evaluates it, so the first claimed send has attempt number `1`.
    - Attempt 1 failure $\rightarrow \sim 5\text{–}8\text{s}$
    - Attempt 2 failure $\rightarrow \sim 10\text{–}13\text{s}$
    - Attempt 3 failure $\rightarrow \sim 20\text{–}23\text{s}$

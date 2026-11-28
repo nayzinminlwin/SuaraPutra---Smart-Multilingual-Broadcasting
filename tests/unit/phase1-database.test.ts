@@ -290,12 +290,18 @@ describe('Phase 1 SQLite persistence', () => {
       level: 'INFO',
       details: {
         workerId: '60123456789',
-        attemptId: 'source-message-id'
+        attemptId: 'source-message-id',
+        errorCode: '60123456789',
+        decision: 'https://private.example/path',
+        from: '60123456789',
+        to: 'https://private.example',
+        outgoingMessageId: '60123456789',
+        resolution: 'manual'
       }
     });
     const unsafeRow = client.database.prepare(
       'SELECT details_json FROM event_logs WHERE id = ?'
     ).get(unsafeEventId) as { details_json: string };
-    expect(JSON.parse(unsafeRow.details_json)).toEqual({});
+    expect(JSON.parse(unsafeRow.details_json)).toEqual({ resolution: 'manual' });
   });
 });

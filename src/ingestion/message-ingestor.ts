@@ -5,6 +5,8 @@ import { PipelineTracer } from '../observability/telemetry.js';
 import { MediaStore } from './media-store.js';
 import { AnnouncementPipeline, type AnnouncementPipelineOptions, type IngestionResult } from './announcement-pipeline.js';
 import { IngestionGatekeeper, type IngestionGatekeeperOptions } from './gatekeeper.js';
+import { silentLogger } from '../observability/logger.js';
+import type { AppLogger } from '../observability/logger.js';
 
 export type { IngestionResult } from './announcement-pipeline.js';
 
@@ -30,6 +32,7 @@ export class MessageIngestor {
   private readonly maxIngestionQueueSize: number;
   private readonly gatekeeper: IngestionGatekeeper;
   private readonly pipeline: AnnouncementPipeline;
+  private readonly logger: AppLogger;
 
   constructor(options: MessageIngestorOptions) {
     this.maxIngestionQueueSize = positiveInteger(
@@ -37,6 +40,7 @@ export class MessageIngestor {
       100,
       'maxIngestionQueueSize'
     );
+    this.logger = options.logger ?? silentLogger;
     this.gatekeeper = options.gatekeeper ?? new IngestionGatekeeper(options);
     this.pipeline = options.announcementPipeline ?? new AnnouncementPipeline(options);
   }
@@ -85,7 +89,8 @@ export class MessageIngestor {
     }
     const tracer = message.tracer ?? new PipelineTracer({
       messageId: message.messageId,
-      waSourceSentTimestampMs: message.timestampMs
+      waSourceSentTimestampMs: message.timestampMs,
+      logger: this.logger
     });
     if (!message.tracer) {
       tracer.startCheckpoint('CP01_INGEST_NORMALIZE');
@@ -99,11 +104,11 @@ export class MessageIngestor {
         maxQueueSize: this.maxIngestionQueueSize,
         rejected: 'backpressure'
       });
-      console.warn('[INGESTION_BACKPRESSURE]', {
+      this.logger.warn({
         messageId: message.messageId,
         queueDepth,
         maxQueueSize: this.maxIngestionQueueSize
-      });
+      }, 'Ingestion queue is full; inbound message rejected');
       return Promise.resolve({
         accepted: false,
         reason: 'queue_full',

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import pino from 'pino';
 import {
-  AiProcessor,
-  type AiUsageLogger
+  AiProcessor
 } from '../../src/ai/ai-processor.js';
 import {
   GeminiModelProvider,
@@ -130,9 +130,11 @@ describe('R5 AI hardening', () => {
       ]
     );
     const waits: number[] = [];
-    const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const logger = pino({ level: 'silent' });
+    const warning = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
     const result = await new AiProcessor({
       provider,
+      logger,
       maxAttempts: 4,
       baseBackoffMs: 100,
       maxBackoffMs: 150,
@@ -222,10 +224,8 @@ describe('R5 AI hardening', () => {
         };
       }
     });
-    const loggerCalls: Array<{ bindings: Record<string, unknown>; message: string }> = [];
-    const logger: AiUsageLogger = {
-      info: (bindings, message) => loggerCalls.push({ bindings, message })
-    };
+    const logger = pino({ level: 'silent' });
+    const info = vi.spyOn(logger, 'info');
 
     const result = await new AiProcessor({
       provider,
@@ -249,17 +249,17 @@ describe('R5 AI hardening', () => {
     });
 
     expect(result.status).toBe('translated');
-    expect(loggerCalls).toHaveLength(2);
-    expect(loggerCalls[0]).toMatchObject({
-      message: 'AI_TOKEN_USAGE',
-      bindings: {
+    expect(info).toHaveBeenCalledTimes(2);
+    expect(info.mock.calls[0]).toEqual([
+      expect.objectContaining({
         eventType: 'AI_TOKEN_USAGE',
         promptTokenCount: 23,
         candidatesTokenCount: 11,
         totalTokenCount: 34
-      }
-    });
-    expect(loggerCalls[1]?.bindings).toMatchObject({
+      }),
+      'AI_TOKEN_USAGE'
+    ]);
+    expect(info.mock.calls[1]?.[0]).toMatchObject({
       promptTokenCount: 7,
       candidatesTokenCount: 3,
       totalTokenCount: 10

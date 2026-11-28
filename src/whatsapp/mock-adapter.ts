@@ -79,7 +79,10 @@ export class MockWhatsAppAdapter implements IWhatsAppAdapter {
 
   async injectSyntheticUpsert(rawPayload: unknown, mediaBuffers: Readonly<Record<string, Buffer>> = {}): Promise<void> {
     if (this.receivingStopped) return;
-    const messages = normalizeUpsert(rawPayload, mediaBuffers, { maxMediaBytes: this.options.maxMediaBytes });
+    const messages = normalizeUpsert(rawPayload, mediaBuffers, {
+      maxMediaBytes: this.options.maxMediaBytes,
+      logger: this.logger
+    });
     const task = (async () => {
       for (const message of messages) {
         for (const handler of this.messageHandlers) await handler(message);

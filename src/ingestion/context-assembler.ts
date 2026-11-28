@@ -5,6 +5,7 @@ import type {
 } from '../database/repositories/source-message.repo.js';
 import type { NormalizedInboundMessage } from '../whatsapp/adapter.js';
 import type { SourceMessage } from '../shared/types.js';
+import { silentLogger, type AppLogger } from '../observability/logger.js';
 
 export type AssembledContext = Readonly<{
   primary: NormalizedInboundMessage;
@@ -17,7 +18,8 @@ export class ContextAssembler {
   constructor(
     private readonly sources: SourceMessageRepository,
     private readonly maxMessages: number,
-    private readonly windowSeconds: number
+    private readonly windowSeconds: number,
+    private readonly logger: AppLogger = silentLogger
   ) {
     if (!Number.isInteger(maxMessages) || maxMessages < 0) throw new Error('Context maxMessages must be non-negative');
     if (!Number.isInteger(windowSeconds) || windowSeconds <= 0) throw new Error('Context windowSeconds must be positive');
@@ -26,7 +28,8 @@ export class ContextAssembler {
   assemble(message: NormalizedInboundMessage, persisted: SourceMessage, pipelineTracer?: PipelineTracer): AssembledContext {
     const tracer = pipelineTracer ?? new PipelineTracer({
       messageId: message.messageId,
-      waSourceSentTimestampMs: message.timestampMs
+      waSourceSentTimestampMs: message.timestampMs,
+      logger: this.logger
     });
     tracer.startCheckpoint('CP04_CONTEXT_ASSEMBLY');
     try {
@@ -57,10 +60,12 @@ export class ContextAssembler {
       });
       return { primary: message, quoted, recent, sourceMessageIds };
     } catch (error) {
-      console.error(`[TRACE:${tracer.traceId}] [CP04_CONTEXT_ASSEMBLY] FAILED`, {
+      this.logger.error({
+        traceId: tracer.traceId,
+        checkpoint: 'CP04_CONTEXT_ASSEMBLY',
         messageId: message.messageId,
-        error: error instanceof Error ? error.message : 'unknown error'
-      });
+        errorCode: error instanceof Error ? error.name : 'CONTEXT_ASSEMBLY_ERROR'
+      }, 'Context assembly failed');
       throw error;
     }
   }

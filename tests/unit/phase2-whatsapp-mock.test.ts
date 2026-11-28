@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import pino from 'pino';
 import { WhatsAppAmbiguousTimeoutError, WhatsAppPermanentError, WhatsAppTransientError } from '../../src/whatsapp/errors.js';
 import { MockWhatsAppAdapter } from '../../src/whatsapp/mock-adapter.js';
 import { normalizeUpsert } from '../../src/whatsapp/event-normalizer.js';
@@ -36,14 +37,15 @@ describe('Phase 2 WhatsApp transport and mock adapter', () => {
   });
 
   it('warns and skips image metadata or buffers above the configured media limit', () => {
-    const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const logger = pino({ level: 'silent' });
+    const warning = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
     const oversizedImage = fixture('04_image_with_caption_event.json');
-    expect(normalizeUpsert(oversizedImage, { 'fixture-04': Buffer.alloc(1025) }, { maxMediaBytes: 1024 })).toEqual([]);
-    expect(normalizeUpsert(oversizedImage, {}, { maxMediaBytes: 32 })).toEqual([]);
+    expect(normalizeUpsert(oversizedImage, { 'fixture-04': Buffer.alloc(1025) }, { maxMediaBytes: 1024, logger })).toEqual([]);
+    expect(normalizeUpsert(oversizedImage, {}, { maxMediaBytes: 32, logger })).toEqual([]);
     expect(warning).toHaveBeenCalledTimes(2);
     expect(warning).toHaveBeenCalledWith(
-      expect.stringContaining('MEDIA_SIZE_EXCEEDED'),
-      expect.objectContaining({ errorCode: 'MediaSizeExceededError' })
+      expect.objectContaining({ errorCode: 'MediaSizeExceededError' }),
+      'Inbound media exceeded configured size limit'
     );
     warning.mockRestore();
   });
@@ -107,12 +109,16 @@ describe('Phase 2 WhatsApp transport and mock adapter', () => {
   });
 
   it('emits CP01-style timing through the normalizer caller boundary without changing normalized data', () => {
-    const spy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
-    const result = normalizeUpsert(fixture('01_text_english_only.json'), {}, { maxMediaBytes: 1024 })[0];
+    const logger = pino({ level: 'silent' });
+    const spy = vi.spyOn(logger, 'debug').mockImplementation(() => undefined);
+    const result = normalizeUpsert(fixture('01_text_english_only.json'), {}, { maxMediaBytes: 1024, logger })[0];
     expect(result.messageId).toBe('fixture-01');
     expect(spy).toHaveBeenCalledWith(
-      expect.stringContaining('[CP01_INGEST_NORMALIZE] DONE'),
-      expect.objectContaining({ t_wa_source_sent_ms: 1794227520000 })
+      expect.objectContaining({
+        checkpoint: 'CP01_INGEST_NORMALIZE',
+        t_wa_source_sent_ms: 1794227520000
+      }),
+      'Pipeline checkpoint completed'
     );
     expect(result.tracer?.getCheckpoints().map(checkpoint => checkpoint.name))
       .toEqual(['CP01_INGEST_NORMALIZE']);

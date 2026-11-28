@@ -22,7 +22,7 @@ import { MessageIngestor, messageIngestorOptionsFromConfig } from './ingestion/m
 import { AnnouncementPipeline } from './ingestion/announcement-pipeline.js';
 import { IngestionGatekeeper } from './ingestion/gatekeeper.js';
 import { HealthMonitor } from './observability/health.js';
-import { createLogger, logSafeConfig } from './observability/logger.js';
+import { bootstrapLogger, createLogger, logSafeConfig } from './observability/logger.js';
 import { BaileysWhatsAppAdapter } from './whatsapp/baileys-client.js';
 import { MockWhatsAppAdapter } from './whatsapp/mock-adapter.js';
 import type { IWhatsAppAdapter } from './whatsapp/adapter.js';
@@ -53,6 +53,7 @@ const SHUTDOWN_FORCE_EXIT_MS = 30_000;
 
 export interface ApplicationOptions {
   config?: EnvConfig;
+  logger?: ReturnType<typeof createLogger>;
   adapter?: IWhatsAppAdapter;
   modelProvider?: IModelProvider;
   startDeliveryLoop?: boolean;
@@ -224,7 +225,7 @@ export class SuaraPutraApplication {
   }
 
   private createRuntime(): ApplicationRuntime {
-    const logger = createLogger(this.config);
+    const logger = this.options.logger ?? createLogger(this.config);
     logSafeConfig(logger, getSafeConfig(this.config));
     const dependencies = this.options.dependencies ?? {};
     const database = dependencies.database ?? new DatabaseClient(this.config.DATABASE_URL, this.config);
@@ -236,7 +237,7 @@ export class SuaraPutraApplication {
       const jobs = dependencies.jobs ?? new DeliveryJobRepository(database);
       const events = dependencies.events ?? new EventLogRepository(database);
       const destinations = getGroupRouting(this.config);
-      const deliveryEventLogger = dependencies.deliveryEventLogger ?? new DeliveryEventLogger(events);
+      const deliveryEventLogger = dependencies.deliveryEventLogger ?? new DeliveryEventLogger(events, logger);
       const announcementReconciler = dependencies.announcementReconciler ?? new AnnouncementReconciler(
         jobs,
         announcements,
@@ -260,8 +261,8 @@ export class SuaraPutraApplication {
       );
       const adapter = dependencies.adapter ?? this.options.adapter ?? (
         this.config.WHATSAPP_ADAPTER_MODE === 'baileys'
-          ? new BaileysWhatsAppAdapter(this.config)
-          : new MockWhatsAppAdapter({ maxMediaBytes: this.config.MAX_MEDIA_BYTES })
+          ? new BaileysWhatsAppAdapter(this.config, { logger })
+          : new MockWhatsAppAdapter({ maxMediaBytes: this.config.MAX_MEDIA_BYTES, logger })
       );
       const provider = this.options.modelProvider ?? this.createModelProvider();
       const processor = dependencies.aiProcessor ?? new AiProcessor({
@@ -277,6 +278,7 @@ export class SuaraPutraApplication {
           const identities = adapter.getBotIdentities();
           return identities.length > 0 ? identities : adapter.getBotJid();
         },
+        logger,
         sources,
         announcements,
         database,
@@ -302,6 +304,7 @@ export class SuaraPutraApplication {
         pacingMs: this.config.DELIVERY_PACING_MS,
         killSwitch: this.config.BROADCAST_KILL_SWITCH,
         retryPolicy: undefined,
+        logger,
         tracerForJob: (job) => this.getPipelineTracer(job.announcementId)
       });
       const recovery = new DeliveryRecoveryScheduler(queue, deliveryEventLogger, {
@@ -361,32 +364,15 @@ export function createApplication(options: ApplicationOptions = {}): SuaraPutraA
 }
 
 async function main(): Promise<void> {
-  const application = createApplication();
-  const startup = application.start();
-  let shutdownPromise: Promise<void> | null = null;
-  const shutdown = (signal: string): void => {
-    if (shutdownPromise) return;
-    console.log(`[APP] ${signal} received; shutting down`);
-    const forceExitTimer = setTimeout(() => {
-      console.error('[APP] Shutdown deadline exceeded');
-      process.exit(1);
-    }, SHUTDOWN_FORCE_EXIT_MS);
-    shutdownPromise = (async () => {
-      await startup;
-      await application.stop();
-      clearTimeout(forceExitTimer);
-      process.exit(0);
-    })().catch((error: unknown) => {
-      console.error('[APP] Shutdown failed', {
-        errorCode: error instanceof Error ? error.name : 'SHUTDOWN_ERROR'
-      });
-      clearTimeout(forceExitTimer);
-      process.exit(1);
-    });
-  };
-  process.on('SIGINT', () => shutdown('SIGINT'));
-  process.on('SIGTERM', () => shutdown('SIGTERM'));
-  await startup;
+  const config = parseEnv();
+  const logger = createLogger(config);
+  const application = createApplication({ config, logger });
+  const controller = createShutdownController(application, logger, {
+    exit: (code) => process.exit(code)
+  });
+  process.on('SIGINT', () => { void controller.shutdown('SIGINT'); });
+  process.on('SIGTERM', () => { void controller.shutdown('SIGTERM'); });
+  await controller.startup;
 }
 
 const isDirectRun = process.argv[1]
@@ -395,11 +381,71 @@ const isDirectRun = process.argv[1]
 
 if (isDirectRun) {
   void main().catch((error: unknown) => {
-    console.error('[APP] Startup failed', {
+    bootstrapLogger.fatal({
       errorCode: error instanceof Error ? error.name : 'STARTUP_ERROR'
-    });
+    }, 'Application startup failed');
     process.exit(1);
   });
+}
+
+export interface ShutdownControllerOptions {
+  hardDeadlineMs?: number;
+  setTimeout?: (handler: () => void, timeoutMs: number) => ReturnType<typeof setTimeout>;
+  clearTimeout?: (timer: ReturnType<typeof setTimeout>) => void;
+  exit?: (code: number) => void;
+}
+
+export function createShutdownController(
+  application: Pick<SuaraPutraApplication, 'start' | 'stop'>,
+  logger: ReturnType<typeof createLogger>,
+  options: ShutdownControllerOptions = {}
+): {
+  startup: Promise<void>;
+  shutdown: (signal: 'SIGINT' | 'SIGTERM') => Promise<void>;
+} {
+  const hardDeadlineMs = options.hardDeadlineMs ?? SHUTDOWN_FORCE_EXIT_MS;
+  const setTimeoutFn = options.setTimeout ?? setTimeout;
+  const clearTimeoutFn = options.clearTimeout ?? clearTimeout;
+  const exit = options.exit ?? ((code: number) => process.exit(code));
+  const startup = application.start();
+  let shutdownPromise: Promise<void> | null = null;
+  let exitRequested = false;
+
+  const shutdown = (signal: 'SIGINT' | 'SIGTERM'): Promise<void> => {
+    if (shutdownPromise) return shutdownPromise;
+    logger.info({ signal }, 'Shutdown signal received');
+    let forceExitTimer: ReturnType<typeof setTimeout> | undefined;
+    forceExitTimer = setTimeoutFn(() => {
+      if (exitRequested) return;
+      exitRequested = true;
+      logger.fatal({ timeoutMs: hardDeadlineMs }, 'Shutdown deadline exceeded');
+      exit(1);
+    }, hardDeadlineMs);
+    shutdownPromise = (async () => {
+      try {
+        await startup;
+        await application.stop();
+        if (exitRequested) return;
+        await flushLogger(logger);
+        if (exitRequested) return;
+        exitRequested = true;
+        exit(0);
+      } catch (error) {
+        if (!exitRequested) {
+          exitRequested = true;
+          logger.error({
+            errorCode: error instanceof Error ? error.name : 'SHUTDOWN_ERROR'
+          }, 'Application shutdown failed');
+          exit(1);
+        }
+      } finally {
+        if (forceExitTimer) clearTimeoutFn(forceExitTimer);
+      }
+    })();
+    return shutdownPromise;
+  };
+
+  return { startup, shutdown };
 }
 
 function remainingMs(deadline: number): number {

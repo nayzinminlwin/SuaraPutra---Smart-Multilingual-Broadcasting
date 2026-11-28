@@ -19,6 +19,7 @@ import type { AnnouncementRepository } from '../database/repositories/announceme
 import type { EventLogRepository } from '../database/repositories/event-log.repo.js';
 import { normalizeWhatsAppText } from './whatsapp-format.js';
 import { AiRequestRateLimiter } from './rate-limiter.js';
+import { silentLogger, type AppLogger } from '../observability/logger.js';
 
 export interface AiProcessInput extends TranslationPromptInput {
   sourceText?: string;
@@ -37,9 +38,7 @@ export interface AiProcessResult {
   validationAttempts: number;
 }
 
-export interface AiUsageLogger {
-  info(bindings: Record<string, unknown>, message: string): void;
-}
+export type AiUsageLogger = AppLogger;
 
 export interface AiProcessorOptions {
   provider: IModelProvider;
@@ -54,7 +53,7 @@ export interface AiProcessorOptions {
   sleep?: (milliseconds: number) => Promise<void>;
   now?: () => number;
   random?: () => number;
-  logger?: AiUsageLogger;
+  logger?: AppLogger;
   announcements?: AnnouncementRepository;
   eventLogs?: EventLogRepository;
 }
@@ -79,7 +78,7 @@ export class AiProcessor {
   private readonly rateLimiter: AiRequestRateLimiter;
 
   constructor(private readonly options: AiProcessorOptions) {
-    this.validator = options.validator ?? new TranslationValidator();
+    this.validator = options.validator ?? new TranslationValidator(options.logger);
     this.scoreThreshold = options.scoreThreshold ?? 4;
     this.maxAttempts = positiveInteger(options.maxAttempts, DEFAULT_MAX_ATTEMPTS, 'maxAttempts');
     this.baseBackoffMs = nonNegativeInteger(options.baseBackoffMs, DEFAULT_BASE_BACKOFF_MS, 'baseBackoffMs');
@@ -102,7 +101,8 @@ export class AiProcessor {
     const tracer = input.tracer ?? new PipelineTracer({
       traceId: input.traceId,
       messageId: input.id,
-      waSourceSentTimestampMs: Date.now()
+      waSourceSentTimestampMs: Date.now(),
+      logger: this.options.logger
     });
     const firstRequest = this.requestFor(input, buildTranslationPrompt(input));
     let generated: GeneratedResponse;
@@ -125,9 +125,6 @@ export class AiProcessor {
     let totalAttempts = generated.attempts;
     const shouldTranslate = input.type === 'TEXT CAPTION FROM IMAGE' || response.score >= this.scoreThreshold;
     if (!shouldTranslate) {
-      if (response.English !== null || response.Malay !== null || response.Tamil !== null || response.Mandarin !== null) {
-        throw new Error('Low-scoring response must contain null language fields');
-      }
       this.logEvent('AI_IGNORED', input, { score: response.score });
       return { response, status: 'ignored', validation: null, attempts: totalAttempts, validationAttempts: 0 };
     }
@@ -135,12 +132,13 @@ export class AiProcessor {
     let validationAttempts = 1;
     let validation = this.validateSource(input, response, tracer);
     while (!validation.valid && validationAttempts <= this.maxValidationRetries) {
-      console.warn('[WARN] [CP06_VALIDATION:RETRY]', {
+      (this.options.logger ?? silentLogger).warn({
+        traceId: tracer.traceId,
         id: input.id,
         retry: validationAttempts,
         maxRetries: this.maxValidationRetries,
         errorCount: validation.errors.length
-      });
+      }, 'Translation validation failed; requesting regeneration');
       const retryPrompt = buildTranslationPrompt({
         ...input,
         otherAttributes: [
@@ -162,11 +160,12 @@ export class AiProcessor {
         this.assertResponseContract(input, regeneratedResponse, true);
       } catch (error) {
         const contractErrors = [safeErrorName(error)];
-        console.error('[ERROR] [CP05_AI_PROCESS:FAILED]', {
+        (this.options.logger ?? silentLogger).error({
+          traceId: tracer.traceId,
           id: input.id,
           errorCode: contractErrors[0],
           errorCount: contractErrors.length
-        });
+        }, 'AI response contract validation failed');
         this.markHeld(input, contractErrors.length, contractErrors[0]);
         return {
           response: regeneratedResponse,
@@ -195,10 +194,11 @@ export class AiProcessor {
       };
     }
 
-    console.error('[ERROR] [CP05_AI_PROCESS:FAILED]', {
+    (this.options.logger ?? silentLogger).error({
+      traceId: tracer.traceId,
       id: input.id,
       errorCount: validation.errors.length
-    });
+    }, 'AI translation validation failed');
     this.markHeld(input, validation.errors.length);
     return {
       response,
@@ -256,13 +256,13 @@ export class AiProcessor {
           throw new RangeError('Retry random source must return a number in [0, 1)');
         }
         const backoffMs = exponentialMs + Math.floor(randomValue * (this.jitterMs + 1));
-        console.warn('[WARN] [CP05_AI_PROCESS:RETRY]', {
+        (this.options.logger ?? silentLogger).warn({
           attempt: attempts,
           maxAttempts: this.maxAttempts,
           backoffMs,
           errorCode: safeErrorName(error),
           status: transientStatus(error)
-        });
+        }, 'AI provider request will retry');
         await this.sleep(backoffMs);
         continue;
       }
@@ -340,6 +340,10 @@ export class AiProcessor {
       [response.English, response.Malay, response.Tamil, response.Mandarin].some(value => value !== null)) {
       throw new Error('Low-scoring TEXT-MESSAGE response must contain null language fields');
     }
+    if (input.type === 'TEXT-MESSAGE' && response.score >= this.scoreThreshold &&
+      [response.English, response.Malay, response.Tamil, response.Mandarin].some(value => value === null)) {
+      throw new Error('Worthwhile TEXT-MESSAGE response must contain all language fields');
+    }
   }
 
   private recordTokenUsage(input: AiProcessInput, usage: ModelTokenUsage | null, attempt: number): void {
@@ -398,11 +402,11 @@ export class AiProcessor {
   private recordProviderFailure(input: AiProcessInput, error: unknown): void {
     const errorCode = safeErrorName(error);
     const status = transientStatus(error);
-    console.error('[ERROR] [CP05_AI_PROCESS:FAILED]', {
+    (this.options.logger ?? silentLogger).error({
       id: input.id,
       errorCode,
       status
-    });
+    }, 'AI provider request failed');
     this.markHeld(input, 1, errorCode, status);
   }
 }

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { silentLogger, type AppLogger } from './logger.js';
 
 export const PIPELINE_CHECKPOINTS = [
   'CP01_INGEST_NORMALIZE',
@@ -41,11 +42,19 @@ export class PipelineTracer {
   private readonly active = new Map<string, ActiveCheckpoint>();
   private readonly records: CheckpointRecord[] = [];
 
-  constructor(options: { traceId?: string; messageId: string; waSourceSentTimestampMs: number }) {
+  constructor(options: {
+    traceId?: string;
+    messageId: string;
+    waSourceSentTimestampMs: number;
+    logger?: AppLogger;
+  }) {
     this.traceId = options.traceId ?? randomUUID();
     this.messageId = options.messageId;
     this.waSourceSentTimestampMs = options.waSourceSentTimestampMs;
+    this.logger = options.logger ?? silentLogger;
   }
+
+  private readonly logger: AppLogger;
 
   startCheckpoint(name: string): void {
     if (this.active.has(name)) {
@@ -63,7 +72,7 @@ export class PipelineTracer {
     const record = { name, durationUs, outcome: 'completed' as const, ...(metadata ? { metadata } : {}) };
     this.active.delete(name);
     this.records.push(record);
-    console.log(`[TRACE:${this.traceId}] ✔ [${name}] DONE (${durationUs} μs)`, metadata ?? '');
+    this.logger.debug({ ...metadata, traceId: this.traceId, checkpoint: name, durationUs }, 'Pipeline checkpoint completed');
     return record;
   }
 
@@ -79,7 +88,7 @@ export class PipelineTracer {
     const record = { name, durationUs, outcome: 'failed' as const, metadata };
     this.active.delete(name);
     this.records.push(record);
-    console.error(`[TRACE:${this.traceId}] ✖ [${name}] FAILED after ${durationUs} μs`, metadata);
+    this.logger.error({ ...metadata, traceId: this.traceId, checkpoint: name, durationUs }, 'Pipeline checkpoint failed');
     return record;
   }
 
@@ -99,10 +108,14 @@ export class PipelineTracer {
     errorReason: string,
     backoffMs: number
   ): void {
-    console.warn(
-      `[TRACE:${this.traceId}] [WARN] [${checkpointName}:RETRY] ` +
-        `Attempt ${attempt}/${maxAttempts} | reason=${errorReason} | nextRetryBackoffMs=${backoffMs}`
-    );
+    this.logger.warn({
+      traceId: this.traceId,
+      checkpoint: checkpointName,
+      attempt,
+      maxAttempts,
+      errorCode: errorReason,
+      backoffMs
+    }, 'Pipeline operation scheduled for retry');
   }
 
   finalizeJourney(finalDispatchTimestampMs: number): JourneySummary {
@@ -122,7 +135,7 @@ export class PipelineTracer {
       totalE2eWallMs: finalDispatchTimestampMs - this.waSourceSentTimestampMs,
       checkpoints: [...this.records]
     };
-    console.log(`[TRACE:${this.traceId}] 🏁 [JOURNEY_SUMMARY]`, summary);
+    this.logger.info(summary, 'Pipeline journey completed');
     return summary;
   }
 
