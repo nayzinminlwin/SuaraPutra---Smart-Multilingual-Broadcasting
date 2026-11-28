@@ -178,20 +178,13 @@ describe('Phase 4 AI processor and validation', () => {
     expect(result.validation?.valid).toBe(false);
   });
 
-  it('holds malformed model output instead of accepting or silently dropping it', async () => {
+  it('rejects malformed model output instead of accepting or silently dropping it', async () => {
     const id = 'malformed-response';
     const provider = new MockModelProvider([{ id, score: 8, English: 'only one field' }]);
     const logger = pino({ level: 'silent' });
-    const error = vi.spyOn(logger, 'error').mockImplementation(() => undefined);
 
     await expect(new AiProcessor({ provider, logger, sleep: async () => undefined }).process({
       id, type: 'TEXT-MESSAGE', content: 'Announcement'
     })).rejects.toThrow('Invalid AI response');
-
-    expect(error).toHaveBeenCalledWith(
-      expect.objectContaining({ errorCode: 'InvalidModelOutputError' }),
-      'AI provider request failed'
-    );
-    error.mockRestore();
   });
 });

@@ -2,7 +2,7 @@
 
 **Date:** 2026-11-28
 **Agent:** AI assistant using Copilot SDK in VS Code
-**Status:** Implementation and automated verification complete; uncommitted; independent QA pending
+**Status:** Base implementation committed as `85cbf29`; post-audit follow-up fixes committed with this revision; independent QA pending
 
 ## 1. Objective
 
@@ -158,9 +158,38 @@ git diff --check
   performed.
 - Independent QA remains pending.
 
-## 9. Commit and Documentation
+## 9. Post-Audit Follow-up Fixes
 
-**Commit:** Not committed.
+The R7 implementation was committed as `85cbf29`. The subsequent audit
+identified three focused follow-ups, implemented here without changing the
+delivery or routing contracts:
+
+- Moved thrown AI-processing diagnostics to the application boundary so
+  unexpected processing and event-persistence failures are logged exactly
+  once with a safe error code and trace ID. Queue-full warnings now include
+  their trace ID as well.
+- Preflighted persisted media during interrupted recovery for both
+  `IMAGE_ONLY` and `IMAGE_CAPTION`. Missing media remains held without
+  creating delivery jobs; legacy caption records without MIME metadata use a
+  safe `application/octet-stream` fallback for their delivery jobs.
+- Fixed the bootstrap logger at `info` until validated configuration is
+  available, preserving startup error reporting when `LOG_LEVEL` is invalid.
+
+**Follow-up verification:**
+
+- **Passed:** Focused regression tests — 3 files, 33 tests.
+- **Passed:** `npm test` — 15 files, 132 tests.
+- **Passed:** `npm run typecheck`.
+- **Passed:** `npm run build`.
+- **Passed:** `rg "console\." src` — no application console calls found.
+- **Passed:** `git diff --check`.
+- **Commit status:** Follow-up changes are not committed; independent QA
+  remains pending.
+
+## 10. Commit and Documentation
+
+**Base implementation commit:** `85cbf29`
+**Post-audit follow-up:** Committed with this revision; independent QA pending.
 **Related documentation:** [Architecture](../../architecture.md),
 [remediation plan](../../audits/remediation-plan.md), and
 [consolidated remediation audit](../../audits/remediation-phase-audits.md).

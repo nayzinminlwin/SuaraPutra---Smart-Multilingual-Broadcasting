@@ -350,11 +350,12 @@ describe('Phase 3 ingestion pipeline', () => {
 
     expect(rejected).toMatchObject({ accepted: false, reason: 'queue_full' });
     expect(rejected.message.media).toBeNull();
-    expect(warning).toHaveBeenCalledWith({
+    expect(warning).toHaveBeenCalledWith(expect.objectContaining({
+      traceId: expect.any(String),
       messageId: 'backpressure-rejected',
       queueDepth: 2,
       maxQueueSize: 2
-    }, 'Ingestion queue is full; inbound message rejected');
+    }), 'Ingestion queue is full; inbound message rejected');
 
     releaseFirst?.();
     const completed = await Promise.all([active, queuedOne, queuedTwo]);
@@ -488,6 +489,49 @@ describe('Phase 3 ingestion pipeline', () => {
     expect(client.database.prepare('SELECT COUNT(*) AS count FROM delivery_jobs').get()).toEqual({ count: 0 });
   });
 
+  it('logs unexpected AI persistence failures with a safe trace and keeps the announcement held', async () => {
+    const logger = pino({ level: 'silent' });
+    const error = vi.spyOn(logger, 'error').mockImplementation(() => undefined);
+    const eventLogs: Pick<EventLogRepository, 'append' | 'appendAiTokenUsage'> = {
+      append: event => {
+        if (event.eventType === 'AI_IGNORED') throw new Error('synthetic private failure detail');
+        return 1;
+      },
+      appendAiTokenUsage: () => 1
+    };
+    const processor = new AiProcessor({
+      provider: new MockModelProvider([(request: ModelGenerateRequest) => ({
+        id: request.id,
+        score: 2,
+        English: null,
+        Malay: null,
+        Tamil: null,
+        Mandarin: null
+      })]),
+      eventLogs,
+      sleep: async () => undefined
+    });
+    const { ingestor, client } = createIngestor(processor, undefined, [sourceJid], 100, logger);
+
+    const result = await ingestor.enqueue(textMessage('unexpected-ai-persistence'));
+    const announcementId = result.announcementId;
+    if (!announcementId) throw new Error('Expected an announcement ID');
+
+    expect(client.database.prepare(
+      'SELECT status FROM announcements WHERE id = ?'
+    ).get(announcementId)).toEqual({ status: 'held_validation_failed' });
+    expect(client.database.prepare(
+      'SELECT COUNT(*) AS count FROM delivery_jobs WHERE announcement_id = ?'
+    ).get(announcementId)).toEqual({ count: 0 });
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(error).toHaveBeenCalledWith(expect.objectContaining({
+      traceId: expect.any(String),
+      announcementId,
+      errorCode: 'Error'
+    }), 'Announcement AI processing failed; holding announcement');
+    expect(error.mock.calls[0]?.[0]).not.toHaveProperty('message');
+  });
+
   it('persists returned translations as failed when validation remains invalid', async () => {
     const invalid = {
       id: 'placeholder',
@@ -568,24 +612,41 @@ describe('Phase 3 ingestion pipeline', () => {
     ).get('recovery-announcement')).toEqual({ count: 4 });
   });
 
-  it('requeues recoverable IMAGE_ONLY work and holds it when its media file is missing', async () => {
+  it('recovers image work only when media exists and keeps caption MIME metadata usable', async () => {
     const logger = pino({ level: 'silent' });
     const warning = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
-    const harness = createIngestor(undefined, undefined, [sourceJid], 100, logger);
+    const processor = new AiProcessor({
+      provider: new MockModelProvider([(request: ModelGenerateRequest) => ({
+        id: request.id,
+        score: 10,
+        English: 'English poster caption',
+        Malay: 'Kapsyen poster Bahasa Melayu',
+        Tamil: 'தமிழ் சுவரொட்டி',
+        Mandarin: '海报说明'
+      })]),
+      sleep: async () => undefined
+    });
+    const harness = createIngestor(processor, undefined, [sourceJid], 100, logger);
     const mediaStore = new MediaStore(join(harness.directory, 'media'), 1024);
     const stored = await mediaStore.save('recover-image-only', 'image/jpeg', Buffer.from('synthetic image'));
 
-    const insertInterruptedImage = (id: string, mediaLocalPath: string) => {
+    const insertInterruptedImage = (
+      id: string,
+      mediaLocalPath: string,
+      messageKind: 'IMAGE_ONLY' | 'IMAGE_CAPTION' = 'IMAGE_ONLY',
+      mediaMimeType: string | null = 'image/jpeg'
+    ) => {
       const source = harness.sources.insert({
         id: `${id}-source`,
         chatJid: sourceJid,
         messageId: `${id}-source`,
         senderJid: 'person@s.whatsapp.net',
         timestampMs: 1794227520000,
-        messageKind: 'IMAGE_ONLY',
+        messageKind,
+        textContent: messageKind === 'IMAGE_CAPTION' ? 'Details are on the attached poster.' : null,
         contentHash: `hash-${id}`,
         mediaLocalPath,
-        mediaMimeType: 'image/jpeg',
+        mediaMimeType,
         rawPayloadJson: '{}'
       });
       harness.announcements.createWithSources({
@@ -595,9 +656,9 @@ describe('Phase 3 ingestion pipeline', () => {
         classification: 'announcement',
         evaluationScore: 0,
         status: 'processing',
-        payloadType: 'IMAGE_ONLY',
+        payloadType: messageKind,
         mediaLocalPath,
-        mediaMimeType: 'image/jpeg'
+        mediaMimeType
       }, [{ sourceMessageId: source.id, role: 'primary' }]);
       harness.client.database.prepare(
         "UPDATE announcements SET updated_at = '2000-01-01T00:00:00.000Z' WHERE id = ?"
@@ -605,8 +666,14 @@ describe('Phase 3 ingestion pipeline', () => {
     };
 
     insertInterruptedImage('recover-image-only', stored.localPath);
+    insertInterruptedImage('recover-image-caption', stored.localPath, 'IMAGE_CAPTION', null);
     insertInterruptedImage('missing-image-only', join(harness.directory, 'media', 'missing.jpg'));
-    await expect(harness.ingestor.recoverInterrupted('2020-01-01T00:00:00.000Z')).resolves.toBe(1);
+    insertInterruptedImage(
+      'missing-image-caption',
+      join(harness.directory, 'media', 'missing-caption.jpg'),
+      'IMAGE_CAPTION'
+    );
+    await expect(harness.ingestor.recoverInterrupted('2020-01-01T00:00:00.000Z')).resolves.toBe(2);
 
     expect(harness.client.database.prepare(
       'SELECT payload_type, status FROM announcements WHERE id = ?'
@@ -615,13 +682,32 @@ describe('Phase 3 ingestion pipeline', () => {
       'SELECT COUNT(*) AS count FROM delivery_jobs WHERE announcement_id = ? AND payload_type = ?'
     ).get('recover-image-only', 'IMAGE_ONLY')).toEqual({ count: 4 });
     expect(harness.client.database.prepare(
+      'SELECT payload_type, status FROM announcements WHERE id = ?'
+    ).get('recover-image-caption')).toEqual({
+      payload_type: 'IMAGE_CAPTION',
+      status: 'queued'
+    });
+    expect(harness.client.database.prepare(
+      'SELECT COUNT(*) AS count FROM delivery_jobs WHERE announcement_id = ? AND media_mime_type = ?'
+    ).get('recover-image-caption', 'application/octet-stream')).toEqual({ count: 4 });
+    expect(harness.client.database.prepare(
       'SELECT status FROM announcements WHERE id = ?'
     ).get('missing-image-only')).toEqual({ status: 'held_validation_failed' });
     expect(harness.client.database.prepare(
+      'SELECT status FROM announcements WHERE id = ?'
+    ).get('missing-image-caption')).toEqual({ status: 'held_validation_failed' });
+    expect(harness.client.database.prepare(
       'SELECT COUNT(*) AS count FROM delivery_jobs WHERE announcement_id = ?'
     ).get('missing-image-only')).toEqual({ count: 0 });
+    expect(harness.client.database.prepare(
+      'SELECT COUNT(*) AS count FROM delivery_jobs WHERE announcement_id = ?'
+    ).get('missing-image-caption')).toEqual({ count: 0 });
     expect(warning).toHaveBeenCalledWith({
       announcementId: 'missing-image-only',
+      errorCode: 'MEDIA_FILE_UNAVAILABLE'
+    }, 'Interrupted image announcement media is unavailable');
+    expect(warning).toHaveBeenCalledWith({
+      announcementId: 'missing-image-caption',
       errorCode: 'MEDIA_FILE_UNAVAILABLE'
     }, 'Interrupted image announcement media is unavailable');
     warning.mockRestore();

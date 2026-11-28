@@ -72,8 +72,10 @@ export class AnnouncementPipeline {
         waSourceSentTimestampMs: source.timestampMs,
         logger: this.options.logger
       });
-      if (source.messageKind === 'IMAGE_ONLY') {
-        if (!source.mediaLocalPath || !(await isAvailableMediaFile(source.mediaLocalPath))) {
+      let recoveredMediaMimeType = source.mediaMimeType;
+      if (source.messageKind === 'IMAGE_ONLY' || source.messageKind === 'IMAGE_CAPTION') {
+        const mediaLocalPath = source.mediaLocalPath;
+        if (!mediaLocalPath || !(await isAvailableMediaFile(mediaLocalPath))) {
           this.options.announcements.updateOutcome(announcement.id, {
             classification: 'announcement',
             evaluationScore: announcement.evaluationScore,
@@ -85,28 +87,30 @@ export class AnnouncementPipeline {
           }, 'Interrupted image announcement media is unavailable');
           continue;
         }
-        const mediaMimeType = source.mediaMimeType ?? 'application/octet-stream';
-        this.options.onAnnouncementReady({
-          announcement: {
-            id: announcement.id,
-            primarySourceMessageId: source.id,
-            sourceTimestampMs: source.timestampMs,
-            classification: 'announcement',
-            evaluationScore: 10,
-            status: 'processing',
-            payloadType: 'IMAGE_ONLY',
-            mediaLocalPath: source.mediaLocalPath,
-            mediaMimeType
-          },
-          sources: [{ sourceMessageId: source.id, role: 'primary' }],
-          translations: [],
-          mediaLocalPath: source.mediaLocalPath,
-          mediaMimeType,
-          tracer
-        });
-        this.options.onTracer?.(announcement.id, tracer);
-        recovered += 1;
-        continue;
+        recoveredMediaMimeType ??= 'application/octet-stream';
+        if (source.messageKind === 'IMAGE_ONLY') {
+          this.options.onAnnouncementReady({
+            announcement: {
+              id: announcement.id,
+              primarySourceMessageId: source.id,
+              sourceTimestampMs: source.timestampMs,
+              classification: 'announcement',
+              evaluationScore: 10,
+              status: 'processing',
+              payloadType: 'IMAGE_ONLY',
+              mediaLocalPath,
+              mediaMimeType: recoveredMediaMimeType
+            },
+            sources: [{ sourceMessageId: source.id, role: 'primary' }],
+            translations: [],
+            mediaLocalPath,
+            mediaMimeType: recoveredMediaMimeType,
+            tracer
+          });
+          this.options.onTracer?.(announcement.id, tracer);
+          recovered += 1;
+          continue;
+        }
       }
       if (!this.options.aiProcessor) continue;
       let aiResult;
@@ -120,15 +124,12 @@ export class AnnouncementPipeline {
           tracer
         });
       } catch (error) {
+        this.logAiFailure(announcement.id, tracer, error, 'Interrupted announcement AI recovery failed');
         this.options.announcements.updateOutcome(announcement.id, {
           classification: 'announcement',
           evaluationScore: announcement.evaluationScore,
           status: 'held_validation_failed'
         });
-        (this.options.logger ?? silentLogger).error({
-          announcementId: announcement.id,
-          errorCode: error instanceof Error ? error.name : 'AI_RECOVERY_ERROR'
-        }, 'Interrupted announcement AI recovery failed');
         continue;
       }
       if (aiResult.status === 'ignored') {
@@ -168,7 +169,7 @@ export class AnnouncementPipeline {
           status: 'processing',
           payloadType: announcement.payloadType,
           mediaLocalPath: source.mediaLocalPath,
-          mediaMimeType: source.mediaMimeType,
+          mediaMimeType: recoveredMediaMimeType,
           rawAiResponseJson: JSON.stringify(aiResult.response)
         },
         sources: [{ sourceMessageId: source.id, role: 'primary' }],
@@ -178,7 +179,7 @@ export class AnnouncementPipeline {
           return { id: newId(), languageCode, content, validationStatus: 'passed' as const };
         }),
         mediaLocalPath: source.mediaLocalPath,
-        mediaMimeType: source.mediaMimeType,
+        mediaMimeType: recoveredMediaMimeType,
         tracer
       });
       this.options.onTracer?.(announcement.id, tracer);
@@ -225,6 +226,7 @@ export class AnnouncementPipeline {
           tracer
         });
       } catch (error) {
+        this.logAiFailure(announcementId, tracer, error, 'Announcement AI processing failed; holding announcement');
         this.options.announcements.updateOutcome(announcementId, {
           classification: 'announcement',
           evaluationScore: 0,
@@ -394,6 +396,23 @@ export class AnnouncementPipeline {
       tracer
     });
     return announcementId;
+  }
+
+  private logAiFailure(
+    announcementId: string,
+    tracer: PipelineTracer,
+    error: unknown,
+    message: string
+  ): void {
+    const errorName = error instanceof Error ? error.name : '';
+    const errorCode = /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(errorName)
+      ? errorName
+      : 'AI_PROCESSING_ERROR';
+    (this.options.logger ?? silentLogger).error({
+      traceId: tracer.traceId,
+      announcementId,
+      errorCode
+    }, message);
   }
 }
 

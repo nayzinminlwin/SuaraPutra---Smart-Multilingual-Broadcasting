@@ -55,7 +55,7 @@ export interface AiProcessorOptions {
   random?: () => number;
   logger?: AppLogger;
   announcements?: AnnouncementRepository;
-  eventLogs?: EventLogRepository;
+  eventLogs?: Pick<EventLogRepository, 'append' | 'appendAiTokenUsage'>;
 }
 
 const DEFAULT_MAX_ATTEMPTS = 3;
@@ -402,11 +402,6 @@ export class AiProcessor {
   private recordProviderFailure(input: AiProcessInput, error: unknown): void {
     const errorCode = safeErrorName(error);
     const status = transientStatus(error);
-    (this.options.logger ?? silentLogger).error({
-      id: input.id,
-      errorCode,
-      status
-    }, 'AI provider request failed');
     this.markHeld(input, 1, errorCode, status);
   }
 }

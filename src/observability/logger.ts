@@ -4,7 +4,7 @@ import type { EnvConfig } from '../config/env.js';
 export type AppLogger = Pick<Logger, 'debug' | 'info' | 'warn' | 'error' | 'fatal'>;
 
 export const silentLogger = pino({ level: 'silent' });
-export const bootstrapLogger = pino({ level: process.env.LOG_LEVEL ?? 'info' });
+export const bootstrapLogger = pino({ level: 'info' });
 
 export function createLogger(config: Pick<EnvConfig, 'LOG_LEVEL' | 'NODE_ENV'>): Logger {
   return pino({

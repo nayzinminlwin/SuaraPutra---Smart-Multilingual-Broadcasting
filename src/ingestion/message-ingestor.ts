@@ -105,6 +105,7 @@ export class MessageIngestor {
         rejected: 'backpressure'
       });
       this.logger.warn({
+        traceId: tracer.traceId,
         messageId: message.messageId,
         queueDepth,
         maxQueueSize: this.maxIngestionQueueSize

@@ -1,7 +1,7 @@
 # Remediation Phase Audit Log (R1–R8)
 
 **Review date:** 2026-11-28
-**Reviewed through:** R7 Final Polish implementation review (uncommitted worktree), following the R6 and pre-R7 reliability-foundations reviews
+**Reviewed through:** R7 Final Polish implementation commit `85cbf29`, its post-audit follow-up fixes, and the follow-up re-audit, following the R6 and pre-R7 reliability-foundations reviews
 **Document status:** Ongoing; R1–R7 and the pre-R7 reliability-foundations follow-up are recorded, with further phase audits to be appended after review.
 **Review type:** Consolidated implementation review from this development session; this is not an independent QA sign-off.
 
@@ -26,16 +26,16 @@ No live provider or production data was used for R5 or R6 verification. No
 production database, WhatsApp account, authentication state, or private
 operational data was accessed.
 
-The R7 implementation addresses the remaining planned logger conversion,
-event-detail value filtering, shutdown control, reconnect bound, caption
-handling, and language-order duplication. Its full suite, typecheck, build,
-and source console search pass. The R7 review closes PRF-A for current
-call-sites and adds the recommended injectable shutdown-controller tests,
-while identifying two remaining behavior/coverage gaps: some unexpected AI
-errors still become held announcements without a diagnostic, and interrupted
-`IMAGE_CAPTION` recovery does not preflight its persisted media file. A
-smaller startup-diagnostic issue also remains around eager logger creation
-from an unvalidated environment value.
+The R7 implementation addresses the planned logger conversion, event-detail
+filtering, shutdown control, reconnect bound, caption handling, and
+language-order duplication. Its full suite, typecheck, build, and source
+console search pass. The initial R7 audit identified follow-ups for unexpected
+AI errors, interrupted `IMAGE_CAPTION` media, and bootstrap logger setup.
+Those fixes now log thrown AI failures at the pipeline boundary, preflight
+persisted media, and keep bootstrap logging valid before configuration
+validation. The follow-up re-audit confirms the AI and startup fixes; it finds
+that the media preflight still proves file metadata rather than read access,
+and notes that provider status is no longer included in the Pino failure log.
 
 The pre-R7 reliability-foundations follow-up (`18f5841`) closes the attempt
 history/requeue collision and adds repository-boundary event-detail filtering
@@ -792,7 +792,7 @@ operational assumptions until their limits are verified or revisited.
 ## Phase R7 — Final Polish
 
 **Review date:** 2026-11-28
-**Commit under review:** Uncommitted R7 worktree
+**Commit under review:** R7 implementation commit `85cbf29`; follow-up fixes are committed with this revision
 **Scope:** Structured logging, event-detail filtering, shutdown, delivery
 edge cases, reconnect bounds, AI response contracts, language ordering,
 dead-letter behavior, recovery tests, and directly related documentation.
@@ -847,6 +847,13 @@ production-data safety.
   later phase in the current remediation plan is defined to fix them
   automatically. Resolve this as an R7 follow-up before relying on the new
   logging as the operational failure record.
+- **Resolution:** Thrown AI-processing errors are now logged once at the
+  application boundary with a safe error code, announcement ID, and trace ID;
+  internal provider-failure handling no longer emits a duplicate diagnostic.
+  Interrupted recovery uses the same boundary, and queue-backpressure warnings
+  include the trace ID. A regression test forces an `AI_IGNORED` event-write
+  failure and verifies the announcement remains held, creates no jobs, and
+  emits one correlated log without the error message.
 
 ### Finding R7-B — Interrupted image-caption recovery does not check media availability
 
@@ -875,6 +882,13 @@ production-data safety.
   recovery coverage, but the current R7 tests do not exercise this image
   subtype. No defined later remediation phase automatically closes this gap;
   include it before claiming media recovery coverage is complete.
+- **Resolution:** Recovery now preflights persisted media for both
+  `IMAGE_ONLY` and `IMAGE_CAPTION` before resuming work. Missing media is held
+  with `MEDIA_FILE_UNAVAILABLE` and produces no delivery jobs; valid caption
+  media resumes translation and delivery. A safe MIME fallback is persisted
+  to delivery jobs when older caption records lack MIME metadata. The
+  follow-up re-audit finds a remaining readability limitation; see the
+  re-audit section below.
 
 ### Finding R7-C — Bootstrap logger uses an unvalidated environment level
 
@@ -895,6 +909,10 @@ production-data safety.
   checklist and is not automatically covered by an upcoming phase. It is a
   small diagnostic-hardening follow-up, not a blocker for normal valid
   configuration.
+- **Resolution:** The bootstrap logger now uses fixed `info` level until
+  environment configuration has been validated. A module-isolated test
+  confirms importing it succeeds with an invalid `LOG_LEVEL` and retains the
+  valid bootstrap level.
 
 ### R7 closure of pre-R7 findings and cross-feature notes
 
@@ -922,9 +940,76 @@ production-data safety.
 
 ### Recommendation
 
-The broad R7 refactor is coherent and the suite passes, but treat the
-unexpected-AI-error diagnostic and `IMAGE_CAPTION` recovery preflight as
-follow-up items before declaring the recovery/observability story complete.
-The eager bootstrap logger issue is low priority. Preserve PRF-B as a
-pre-exposure requirement for any event-log browser; the other R6 operational
-assumptions remain explicitly accepted rather than solved by this phase.
+The follow-up fixes close R7-A and R7-C and address missing media for R7-B;
+they do not yet prove that a present media file is readable. Resolve or
+explicitly accept that residual before treating R7-B as fully closed.
+Independent QA remains pending. Preserve PRF-B as a pre-exposure requirement
+for any event-log browser; the other R6 operational assumptions remain
+explicitly accepted rather than solved by this phase.
+
+## R7 Follow-up Re-Audit
+
+**Review date:** 2026-11-28
+**Scope:** Re-check the fixes for R7-A through R7-C against the
+R7 logging, AI, recovery, delivery, and startup contracts, including their
+effects on adjacent services.
+**Review type:** Same-session implementation re-audit; not independent QA.
+
+### Results
+
+- **R7-A — AI diagnostics:** The default ingestion and interrupted-recovery
+  paths now catch thrown `AiProcessor` errors at the pipeline boundary, log
+  one safe diagnostic containing `traceId`, `announcementId`, and a bounded
+  `errorCode`, then preserve the held outcome. Removing the processor's
+  duplicate thrown-error log is consistent with the current call graph:
+  `AnnouncementPipeline` is the production caller. The event-write failure
+  regression test verifies the held state, no jobs, and a single message-free
+  log. One observability detail was lost in the move: provider HTTP status is
+  still persisted in `AI_PROCESS_FAILED` event details, but no longer appears
+  in the Pino error record, which contains only the error name/code. If
+  external Pino logs are the primary operator surface, consider retaining the
+  numeric status there as well; otherwise it requires querying event logs.
+- **R7-B — Image-caption recovery:** Missing, empty, or non-regular media is
+  held before AI recovery and queue persistence; the test verifies no jobs are
+  created for missing caption media. Valid caption recovery queues all four
+  jobs, and the MIME fallback is present on those jobs, which is the metadata
+  consumed by `DeliveryDispatcher`. The interrupted announcement row itself
+  can retain a null MIME value when it already existed, but dispatch uses the
+  job's fallback value, so this is not a delivery defect.
+- **R7-C — Bootstrap logger:** The logger remains valid at import time, while
+  the configured logger is still created from validated environment values.
+  An additional `npm run dev` smoke test with `LOG_LEVEL=invalid-level`
+  reached the normal `Application startup failed` fatal log and exited with
+  code 1. The catch currently reports only `errorCode: "Error"`, so this
+  confirms the startup path but does not identify the invalid field; any
+  richer diagnostic should avoid logging arbitrary environment values.
+
+### Residual R7-B finding — Media readability is not preflighted
+
+- **Severity:** Medium, conditional on filesystem permissions or corruption.
+- **Evidence:** `isAvailableMediaFile()` uses `stat()` and checks only regular
+  file type and nonzero size. It does not open the file for reading. On a
+  POSIX deployment, a file can pass `stat()` while lacking read permission.
+  Recovery can then queue the jobs, and the dispatcher's later `readFile()`
+  failure is classified by `RetryPolicy` as `failed_permanent` rather than
+  held as a media-integrity issue.
+- **Impact:** This leaves a narrower version of the original media-recovery
+  risk for both image kinds. It does not invalidate the missing-file fix or
+  change the routing contract, but an inaccessible image may still become
+  four terminal delivery failures.
+- **Recommendation:** Before marking R7-B fully closed, decide whether to
+  preflight actual read access (for example, open and close the regular file)
+  or explicitly accept permission-related failures as an operational risk.
+  Keep the existing `R6-H` limitation visible: filesystem errors other than
+  `ENOENT` currently propagate from recovery and can fail application startup.
+
+### Verification
+
+- **Passed:** `npm test` — 15 files, 132 tests.
+- **Passed:** `npm run typecheck` and `npm run build`.
+- **Passed:** Invalid-`LOG_LEVEL` startup smoke test — fatal startup message,
+  exit code 1.
+- **Passed:** `rg "console\." src` returned no matches; `git diff --check`.
+- **Limitations:** No live WhatsApp/provider test or POSIX permission test was
+  run in this Windows environment. The follow-up changes are committed;
+  independent QA is pending.
