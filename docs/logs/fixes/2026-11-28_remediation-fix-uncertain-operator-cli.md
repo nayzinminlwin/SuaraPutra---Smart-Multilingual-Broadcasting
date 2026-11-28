@@ -98,5 +98,5 @@ git diff --check
 
 ## 8. Commit and Follow-up
 
-**Commit:** Not committed
+**Commit:** `ce1a4cc83d578361e5daf7c760b943dd363b831f`
 **Related documentation:** [Architecture](../../architecture.md), [operations runbook](../../operations-runbook.md), and the [QA report](../test/2026-11-28_remediation-plan-independent-qa.md).
