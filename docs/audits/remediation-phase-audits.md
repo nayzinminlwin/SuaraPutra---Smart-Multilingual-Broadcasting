@@ -1,8 +1,8 @@
 # Remediation Phase Audit Log (R1–R8)
 
 **Review date:** 2026-11-27
-**Reviewed through:** `dev` R6 implementation review; commit hash recorded in the phase completion report
-**Document status:** Ongoing; R1–R6 recorded, with further phase audits to be appended after review.
+**Reviewed through:** `dev` R6 implementation review and pre-R7 reliability foundations (`18f5841`)
+**Document status:** Ongoing; R1–R6 and the pre-R7 reliability-foundations follow-up are recorded, with further phase audits to be appended after review.
 **Review type:** Consolidated implementation review from this development session; this is not an independent QA sign-off.
 
 ## Executive Summary
@@ -25,6 +25,16 @@ operator-facing resolution interface.
 No live provider or production data was used for R5 or R6 verification. No
 production database, WhatsApp account, authentication state, or private
 operational data was accessed.
+
+The pre-R7 reliability-foundations follow-up (`18f5841`) closes the attempt
+history/requeue collision and adds repository-boundary event-detail filtering
+and bounded shutdown drains. Review of the committed changes found no
+demonstrated data-loss or duplicate-send regression in those paths. Remaining
+risks are that event string values are syntax-checked rather than constrained
+to known code vocabularies, historical event rows are unchanged, the dead-letter
+methods have no operator-facing API/UI, and process-level signal/forced-exit
+behavior has not been exercised by a subprocess test. These boundaries are
+mapped below to the R7 and admin-panel work rather than treated as completed.
 
 ## Phase R1 — Critical Foundation Fixes
 
@@ -649,3 +659,121 @@ restart-loss assumption is documented, with Baileys replay verification and
 the connected queue-full limitation retained as operational caveats. R6-G is
 corrected. R6-A, R6-B, R6-C, R6-F, and the uncovered portions of R6-H/R6-I
 remain separate follow-ups and are not implicitly resolved by R7.
+
+## Pre-R7 Reliability Foundations — Follow-up Audit
+
+**Review date:** 2026-11-27
+**Commit under review:** `18f58417834bcd8a871b59b8731fc4e151e0296e`
+**Scope:** Per-job delivery-attempt history and failed-job requeue, event-detail
+privacy filtering, and coordinated shutdown across dispatch, WhatsApp intake,
+ingestion, retention, and SQLite.
+**Review type:** Same-session implementation audit; not an independent QA sign-off.
+
+### Overall assessment
+
+The implementation addresses the three authorized cross-cutting risks without
+changing message classification, routing, or the uncertain-send policy.
+`delivery_jobs.attempts` remains a retry-budget counter, while attempt history
+is allocated from persisted per-job history. Requeue is restricted to
+`failed_permanent`, retains attempts, and is transactional with the
+announcement-state update. Shutdown stops dispatch and drains sends before
+disconnecting WhatsApp, then drains ingestion/retention before checkpointing
+and closing SQLite. The R6 accepted-memory and Baileys-replay assumptions
+remain assumptions; this follow-up does not enforce a byte-weighted queue cap
+or prove provider replay behavior.
+
+The full suite, typecheck, and build passed before the commit. The tests cover
+multiple requeue cycles, safe event-detail filtering, ingestion timeout and
+admission rejection, an in-flight send drain, and SQLite remaining available
+while ingestion finishes. The committed development log also records that
+signal-handler, forced-exit, and process-level logger-flush behavior was not
+tested in a spawned process.
+
+### Finding PRF-A — Allowed event-string values are not semantically constrained
+
+- **Severity:** Medium (privacy-boundary hardening)
+- **Finding:** `EventLogRepository` allowlists detail keys and checks several
+  string values against a character/length pattern. That pattern does not
+  establish that a value is a safe operational code: for example, a numeric
+  phone-like string is valid for `errorCode`, `decision`, `from`, or `to`.
+  Current call sites reviewed use internal error names, retry codes, and
+  state values, so this audit did not identify a currently triggered
+  source-content leak through those fields. However, the repository contract
+  accepts arbitrary strings for them, leaving future or accidental callers
+  able to persist a source-derived identifier under an approved key.
+- **Impact:** The field allowlist materially reduces accidental payload
+  logging, but its strongest privacy promise depends on all callers continuing
+  to pass trusted values. A future adapter or dashboard integration could
+  mistake a free-form value for a code and bypass the intended boundary.
+- **Recommendation:** Use per-key bounded vocabularies or typed internal
+  code/state unions where values are finite; retain narrowly validated IDs
+  only where free-form identifiers are required. Add a synthetic test with
+  phone-like and URL-like values in approved string fields.
+- **Upcoming-phase mapping:** R7 explicitly includes event-detail allowlisting
+  and safe-diagnostics verification, so strengthen that acceptance check
+  before calling the logging work complete. This is not a request for a
+  general-purpose PII masking framework.
+
+### Finding PRF-B — Existing event rows are not retroactively filtered
+
+- **Severity:** Medium (historical privacy exposure)
+- **Finding:** Sanitization applies to new `EventLogRepository.append()`
+  writes. Existing `event_logs.details_json` rows written before this commit
+  are unchanged, and no migration or redaction procedure was added.
+- **Impact:** A future audit-log browser or other reader may still expose
+  sensitive values already persisted by older versions even though new writes
+  are filtered. The risk depends on the contents and retention of the
+  deployed database; no production database was inspected.
+- **Recommendation:** Before enabling an operator-facing event-log browser,
+  decide whether existing rows require a tested, backed-up redaction/migration
+  or whether retention will expire them before exposure. Do not silently
+  rewrite operational records.
+- **Upcoming-phase mapping:** The current R7 plan filters new writes but does
+  not include historical-row cleanup. The planned admin-panel audit browser
+  makes this a pre-exposure decision; it is not solved by the repository
+  allowlist.
+
+### Finding PRF-C — Shutdown process guarantees lack process-level verification
+
+- **Severity:** Medium (verification gap; no defect reproduced)
+- **Finding:** Integration tests establish that active sends and ingestion
+  drain before disconnect/SQLite close. They do not spawn the application to
+  deliver `SIGINT`/`SIGTERM`, prove repeated signals share one shutdown,
+  exercise the 30-second forced exit, verify failure exit status, or observe
+  Pino flush completion.
+- **Impact:** The component-level ordering is supported by tests, but the
+  process boundary that enforces exit behavior is verified only by code
+  inspection and build/typecheck. Signal timing and timer behavior therefore
+  remain an operational uncertainty.
+- **Recommendation:** Add a bounded subprocess test (using a test-only
+  application configuration) for successful signal shutdown and a controlled
+  timeout/failure path. Avoid tests that wait the full 30 seconds; make the
+  deadline injectable or exercise a bounded lower-level seam without changing
+  production defaults.
+- **Upcoming-phase mapping:** R7's verification section explicitly requires
+  successful exit and forced-exit behavior. This remains open until those
+  process-level expectations are exercised; the current integration tests do
+  not fully satisfy that verification item.
+
+### Cross-feature and scope notes
+
+- `listFailedJobs()` and `requeue()` are backend queue/service methods only;
+  this commit adds no authenticated HTTP route, dashboard screen, or CLI.
+  The future admin-panel plan now describes retrying only
+  `failed_permanent` jobs, but that planned UI is not implemented here.
+- Requeueing a permanently failed job is not a resolution path for an
+  `uncertain` send. The existing R6-C gap—an operator workflow to verify and
+  resolve uncertain outcomes—remains separate and is not closed by this
+  dead-letter work.
+- The R7 plan contains additional unfinished tasks (including broader
+  `console.*` replacement, reconnect bounds, empty-caption handling, shared
+  `LANGUAGE_ORDER`, response-contract consolidation, and recovery tests).
+  Completing these three foundations does not mean R7 or combined R7/R8 is
+  complete.
+
+### Recommendation
+
+Proceed with the remaining R7 scope, keeping PRF-A and PRF-C visible in its
+acceptance evidence. Resolve PRF-B before exposing historical event details
+through the admin audit browser. Preserve the accepted R6-D/R6-E tradeoffs as
+operational assumptions until their limits are verified or revisited.
