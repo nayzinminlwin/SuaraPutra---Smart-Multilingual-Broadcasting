@@ -14,7 +14,13 @@ import {
 import { createLogger } from '../observability/logger.js';
 import type { AppLogger } from '../observability/logger.js';
 import type { EnvConfig } from '../config/env.js';
-import { WhatsAppAmbiguousTimeoutError, WhatsAppInvalidInputError, WhatsAppPermanentError, WhatsAppTransientError } from './errors.js';
+import {
+  WhatsAppAmbiguousOutcomeError,
+  WhatsAppAmbiguousTimeoutError,
+  WhatsAppInvalidInputError,
+  WhatsAppPermanentError,
+  WhatsAppTransientError
+} from './errors.js';
 import type {
   ConnectionChangeHandler, ConnectionStatus, GroupMetadataSummary, IWhatsAppAdapter,
   InboundMessageHandler, NormalizedInboundMessage, OutboundMessagePayload, SendMessageResult
@@ -104,11 +110,17 @@ export class BaileysWhatsAppAdapter implements IWhatsAppAdapter {
     try {
       const result = await this.withTimeout(socket.sendMessage(targetGroupJid, content), this.sendTimeoutMs);
       const outgoingMessageId = result?.key?.id;
-      if (!outgoingMessageId) throw new WhatsAppTransientError('WhatsApp returned no outgoing message ID');
+      if (!outgoingMessageId) {
+        throw new WhatsAppAmbiguousOutcomeError('WhatsApp send resolved without an outgoing message ID');
+      }
       const acknowledgedAt = new Date();
       return { outgoingMessageId, acknowledgedAtIso: acknowledgedAt.toISOString() };
     } catch (error) {
-      if (error instanceof WhatsAppAmbiguousTimeoutError || error instanceof WhatsAppTransientError || error instanceof WhatsAppInvalidInputError) throw error;
+      if (
+        error instanceof WhatsAppAmbiguousOutcomeError ||
+        error instanceof WhatsAppTransientError ||
+        error instanceof WhatsAppInvalidInputError
+      ) throw error;
       const statusCode = error instanceof Boom ? error.output.statusCode : undefined;
       if (statusCode === 401 || statusCode === 403) throw new WhatsAppPermanentError('WhatsApp rejected the outbound message', { cause: error });
       throw new WhatsAppTransientError('WhatsApp send failed before acknowledgement', { cause: error });

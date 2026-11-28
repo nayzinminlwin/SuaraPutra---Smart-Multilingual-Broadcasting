@@ -164,7 +164,7 @@ export class DeliveryDispatcher {
         );
       }
       if (job.languageOrder === 4) this.mediaCache.delete(job.announcementId);
-      return 'failed';
+      return decision.status === 'uncertain' ? 'uncertain' : 'failed';
     }
     if (acknowledgedAtIso !== null) {
       try {

@@ -1,4 +1,5 @@
 import {
+  WhatsAppAmbiguousOutcomeError,
   WhatsAppAmbiguousTimeoutError,
   WhatsAppPermanentError,
   WhatsAppTransientError
@@ -29,8 +30,14 @@ export class RetryPolicy {
   }
 
   decide(job: Pick<DeliveryJob, 'attempts' | 'maxAttempts'>, error: unknown): RetryDecision {
-    if (error instanceof WhatsAppAmbiguousTimeoutError) {
-      return { status: 'uncertain', code: 'AMBIGUOUS_SEND_TIMEOUT', message: error.message };
+    if (error instanceof WhatsAppAmbiguousOutcomeError) {
+      return {
+        status: 'uncertain',
+        code: error instanceof WhatsAppAmbiguousTimeoutError
+          ? 'AMBIGUOUS_SEND_TIMEOUT'
+          : 'AMBIGUOUS_SEND_OUTCOME',
+        message: error.message
+      };
     }
 
     if (error instanceof WhatsAppTransientError && job.attempts < Math.min(job.maxAttempts, this.maxAttempts)) {

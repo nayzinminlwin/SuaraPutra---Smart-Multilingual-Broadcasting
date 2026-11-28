@@ -18,9 +18,16 @@ export class WhatsAppTransientError extends WhatsAppError {
   }
 }
 
-export class WhatsAppAmbiguousTimeoutError extends WhatsAppError {
+export class WhatsAppAmbiguousOutcomeError extends WhatsAppError {
   constructor(message = 'WhatsApp send outcome is ambiguous after dispatch began', options?: { cause?: unknown }) {
     super(message, 'ambiguous', options);
+    this.name = 'WhatsAppAmbiguousOutcomeError';
+  }
+}
+
+export class WhatsAppAmbiguousTimeoutError extends WhatsAppAmbiguousOutcomeError {
+  constructor(message = 'WhatsApp send outcome is ambiguous after dispatch began', options?: { cause?: unknown }) {
+    super(message, options);
     this.name = 'WhatsAppAmbiguousTimeoutError';
   }
 }

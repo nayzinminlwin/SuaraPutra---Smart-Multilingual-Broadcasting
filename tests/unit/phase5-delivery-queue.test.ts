@@ -19,7 +19,10 @@ import { MessageRouter } from '../../src/routing/message-router.js';
 import { MockWhatsAppAdapter } from '../../src/whatsapp/mock-adapter.js';
 import { PipelineTracer } from '../../src/observability/telemetry.js';
 import { RetryPolicy } from '../../src/delivery/retry-policy.js';
-import { WhatsAppTransientError } from '../../src/whatsapp/errors.js';
+import {
+  WhatsAppAmbiguousOutcomeError,
+  WhatsAppTransientError
+} from '../../src/whatsapp/errors.js';
 import { DeliveryRecoveryScheduler } from '../../src/delivery/recovery-scheduler.js';
 import type { AnnouncementInput, SourceMessageInput } from '../../src/shared/types.js';
 
@@ -399,6 +402,19 @@ describe('Phase 5 delivery queue and dispatcher', () => {
     ).backoffMs).toBe(40000);
   });
 
+  it('holds ambiguous send outcomes without scheduling an automatic retry', () => {
+    const decision = new RetryPolicy().decide(
+      { attempts: 1, maxAttempts: 5 },
+      new WhatsAppAmbiguousOutcomeError('WhatsApp send resolved without an outgoing message ID')
+    );
+
+    expect(decision).toMatchObject({
+      status: 'uncertain',
+      code: 'AMBIGUOUS_SEND_OUTCOME'
+    });
+    expect(decision).not.toHaveProperty('nextAttemptAt');
+  });
+
   it('records safe retry decision logs for retryable and terminal outcomes', async () => {
     const harness = createHarness({ faultModesByTarget: { [destinations.ta]: 'TRANSIENT_ERROR' } });
     persist(harness, announcement('retry-log', 'source-retry-log', 1000));
@@ -525,6 +541,35 @@ describe('Phase 5 delivery queue and dispatcher', () => {
           SELECT id FROM delivery_jobs WHERE announcement_id = 'crashed'
         )
     `).get()).toEqual({ count: 4 });
+  });
+
+  it('does not retry a send that resolved without an outgoing message ID', async () => {
+    const harness = createHarness();
+    persist(harness, announcement('missing-outgoing-id', 'source-missing-outgoing-id', 1000));
+    harness.client.database.prepare(
+      "UPDATE delivery_jobs SET status = 'sent' WHERE language_code <> 'ms'"
+    ).run();
+    const sendMessage = vi.spyOn(harness.adapter, 'sendMessage').mockRejectedValue(
+      new WhatsAppAmbiguousOutcomeError('WhatsApp send resolved without an outgoing message ID')
+    );
+    const dispatcher = createDispatcher(harness, { pacingMs: 0 });
+
+    expect(await dispatcher.dispatchOnce()).toBe('uncertain');
+    const job = harness.client.database.prepare(`
+      SELECT id, status, attempts FROM delivery_jobs
+      WHERE announcement_id = 'missing-outgoing-id' AND language_code = 'ms'
+    `).get() as { id: string; status: string; attempts: number };
+    expect(job).toMatchObject({ status: 'uncertain', attempts: 1 });
+    expect(harness.client.database.prepare(`
+      SELECT status, failure_kind, error_code
+      FROM delivery_attempts WHERE delivery_job_id = ?
+    `).get(job.id)).toEqual({
+      status: 'uncertain',
+      failure_kind: 'ambiguous',
+      error_code: 'AMBIGUOUS_SEND_OUTCOME'
+    });
+    expect(await dispatcher.dispatchOnce()).toBe('idle');
+    expect(sendMessage).toHaveBeenCalledOnce();
   });
 
   it('resolves uncertain jobs to sent or failed_permanent and logs each decision', () => {

@@ -110,4 +110,21 @@ describe('Baileys inbound error boundaries', () => {
     expect(error).toHaveBeenCalledOnce();
     expect(handled).toEqual(['after-normalization-failure']);
   });
+
+  it('classifies a resolved send without an outgoing ID as ambiguous', async () => {
+    const adapter = new BaileysWhatsAppAdapter(config);
+    const sendMessage = vi.fn().mockResolvedValue({ key: {} });
+    const sendSocket = { ...socket(), sendMessage } as unknown as WASocket;
+    Reflect.set(adapter, 'socket', sendSocket);
+    Reflect.set(adapter, 'status', 'open');
+
+    await expect(adapter.sendMessage(
+      '120000000002@g.us',
+      { type: 'TEXT', text: 'Synthetic announcement' }
+    )).rejects.toMatchObject({
+      name: 'WhatsAppAmbiguousOutcomeError',
+      failureKind: 'ambiguous'
+    });
+    expect(sendMessage).toHaveBeenCalledOnce();
+  });
 });
