@@ -1,4 +1,5 @@
-import { stat } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { open, stat } from 'node:fs/promises';
 import { deterministicId, newId } from '../shared/crypto.js';
 import type { LanguageCode } from '../config/groups.js';
 import type { AnnouncementReadyPayload } from '../shared/announcement-ready.js';
@@ -32,6 +33,7 @@ export interface AnnouncementPipelineOptions {
   database: DatabaseClient;
   translations?: TranslationRepository;
   aiProcessor?: AiProcessor;
+  mediaFileCheck?: (path: string) => Promise<boolean>;
   onAnnouncementReady: (announcement: AnnouncementReadyPayload) => void;
   onTracer?: (announcementId: string, tracer: PipelineTracer) => void;
   logger?: AppLogger;
@@ -75,7 +77,16 @@ export class AnnouncementPipeline {
       let recoveredMediaMimeType = source.mediaMimeType;
       if (source.messageKind === 'IMAGE_ONLY' || source.messageKind === 'IMAGE_CAPTION') {
         const mediaLocalPath = source.mediaLocalPath;
-        if (!mediaLocalPath || !(await isAvailableMediaFile(mediaLocalPath))) {
+        let mediaAvailable = false;
+        let mediaErrorCode = 'MEDIA_FILE_UNAVAILABLE';
+        if (mediaLocalPath) {
+          try {
+            mediaAvailable = await (this.options.mediaFileCheck ?? isAvailableMediaFile)(mediaLocalPath);
+          } catch (error) {
+            mediaErrorCode = mediaFileCheckErrorCode(error);
+          }
+        }
+        if (!mediaAvailable) {
           this.options.announcements.updateOutcome(announcement.id, {
             classification: 'announcement',
             evaluationScore: announcement.evaluationScore,
@@ -83,7 +94,7 @@ export class AnnouncementPipeline {
           });
           (this.options.logger ?? silentLogger).warn({
             announcementId: announcement.id,
-            errorCode: 'MEDIA_FILE_UNAVAILABLE'
+            errorCode: mediaErrorCode
           }, 'Interrupted image announcement media is unavailable');
           continue;
         }
@@ -417,13 +428,18 @@ export class AnnouncementPipeline {
 }
 
 async function isAvailableMediaFile(path: string): Promise<boolean> {
-  try {
-    const file = await stat(path);
-    return file.isFile() && file.size > 0;
-  } catch (error) {
-    if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT') {
-      return false;
-    }
-    throw error;
+  const file = await stat(path);
+  if (!file.isFile() || file.size <= 0) return false;
+
+  const handle = await open(path, constants.O_RDONLY);
+  await handle.close();
+  return true;
+}
+
+function mediaFileCheckErrorCode(error: unknown): string {
+  if (typeof error === 'object' && error !== null && 'code' in error) {
+    if (error.code === 'ENOENT') return 'MEDIA_FILE_UNAVAILABLE';
+    if (error.code === 'EACCES' || error.code === 'EPERM') return 'MEDIA_FILE_UNREADABLE';
   }
+  return 'MEDIA_FILE_CHECK_FAILED';
 }

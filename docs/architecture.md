@@ -892,7 +892,7 @@ On application startup (and every $60\text{ seconds}$ thereafter via `DeliveryRe
 2. **Interrupted AI Pipeline Recovery (`announcements.status = 'processing'`):**
    - Query `announcements` where `status = 'processing'` and `updated_at < now - 5 minutes` that have zero `delivery_jobs`, ordered by `source_timestamp_ms ASC, announcement_seq ASC`.
    - For text and image-caption sources, re-trigger `AiProcessor.process()` safely in chronological order.
-   - For `IMAGE_ONLY`, verify the persisted media file exists before recreating passthrough jobs. If it is missing, keep the announcement held, create no jobs, and log a warning; do not silently drop it or queue an unusable payload.
+   - For `IMAGE_ONLY` and `IMAGE_CAPTION`, verify the persisted media file is regular, nonempty, and can be opened read-only before resuming work. If it is missing, unreadable, or encounters a filesystem-check error, keep the announcement held, create no jobs, and log a safe error code; continue recovering other announcements rather than failing startup.
 3. **Bounded Graceful Shutdown (`src/app.ts`):**
    - Upon receiving `SIGINT` or `SIGTERM` (or `app.stop()`), stop dispatch polling/recovery and await the active send before disconnecting WhatsApp, so shutdown does not interrupt an ambiguous remote send.
    - Adapter disconnect stops new intake and awaits active inbound upsert callbacks. Drain queued ingestion and any active retention task while SQLite remains open.

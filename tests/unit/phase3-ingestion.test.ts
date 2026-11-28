@@ -51,7 +51,8 @@ describe('Phase 3 ingestion pipeline', () => {
     botJidProvider?: () => string | string[] | null,
     sourceGroupJids: readonly string[] = [sourceJid],
     maxIngestionQueueSize = 100,
-    logger?: AppLogger
+    logger?: AppLogger,
+    mediaFileCheck?: (path: string) => Promise<boolean>
   ) {
     const directory = mkdtempSync(join(tmpdir(), 'suaraputra-phase3-'));
     const client = new DatabaseClient(join(directory, 'test.sqlite'));
@@ -89,6 +90,7 @@ describe('Phase 3 ingestion pipeline', () => {
       database: client,
       aiProcessor,
       logger,
+      mediaFileCheck,
       onAnnouncementReady: (announcement: Parameters<typeof queue.persistAnnouncement>[0]) => {
         queue.persistAnnouncement(announcement);
       },
@@ -709,6 +711,97 @@ describe('Phase 3 ingestion pipeline', () => {
     expect(warning).toHaveBeenCalledWith({
       announcementId: 'missing-image-caption',
       errorCode: 'MEDIA_FILE_UNAVAILABLE'
+    }, 'Interrupted image announcement media is unavailable');
+    warning.mockRestore();
+  });
+
+  it('holds interrupted image work when media access fails without aborting recovery', async () => {
+    const logger = pino({ level: 'silent' });
+    const warning = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const mediaLocalPath = 'synthetic-unreadable-media.jpg';
+    const mediaFileCheck = vi.fn(async (path: string) => {
+      if (path === mediaLocalPath) {
+        throw Object.assign(new Error('Synthetic permission failure'), { code: 'EACCES' });
+      }
+      return true;
+    });
+    const harness = createIngestor(undefined, undefined, [sourceJid], 100, logger, mediaFileCheck);
+    const source = harness.sources.insert({
+      id: 'unreadable-media-source',
+      chatJid: sourceJid,
+      messageId: 'unreadable-media-source',
+      senderJid: 'person@s.whatsapp.net',
+      timestampMs: 1794227520000,
+      messageKind: 'IMAGE_CAPTION',
+      textContent: 'Synthetic caption',
+      contentHash: 'hash-unreadable-media',
+      mediaLocalPath,
+      mediaMimeType: 'image/jpeg',
+      rawPayloadJson: '{}'
+    });
+    harness.announcements.createWithSources({
+      id: 'unreadable-media-announcement',
+      primarySourceMessageId: source.id,
+      sourceTimestampMs: source.timestampMs,
+      classification: 'announcement',
+      evaluationScore: 0,
+      status: 'processing',
+      payloadType: 'IMAGE_CAPTION',
+      mediaLocalPath,
+      mediaMimeType: 'image/jpeg'
+    }, [{ sourceMessageId: source.id, role: 'primary' }]);
+    harness.client.database.prepare(
+      "UPDATE announcements SET updated_at = '2000-01-01T00:00:00.000Z' WHERE id = ?"
+    ).run('unreadable-media-announcement');
+    const recoverableMediaPath = join(harness.directory, 'media', 'recoverable.jpg');
+    const recoverableSource = harness.sources.insert({
+      id: 'recoverable-media-source',
+      chatJid: sourceJid,
+      messageId: 'recoverable-media-source',
+      senderJid: 'person@s.whatsapp.net',
+      timestampMs: 1794227521000,
+      messageKind: 'IMAGE_ONLY',
+      textContent: null,
+      contentHash: 'hash-recoverable-media',
+      mediaLocalPath: recoverableMediaPath,
+      mediaMimeType: 'image/jpeg',
+      rawPayloadJson: '{}'
+    });
+    harness.announcements.createWithSources({
+      id: 'recoverable-media-announcement',
+      primarySourceMessageId: recoverableSource.id,
+      sourceTimestampMs: recoverableSource.timestampMs,
+      classification: 'announcement',
+      evaluationScore: 0,
+      status: 'processing',
+      payloadType: 'IMAGE_ONLY',
+      mediaLocalPath: recoverableMediaPath,
+      mediaMimeType: 'image/jpeg'
+    }, [{ sourceMessageId: recoverableSource.id, role: 'primary' }]);
+    harness.client.database.prepare(
+      "UPDATE announcements SET updated_at = '2000-01-01T00:00:00.000Z' WHERE id = ?"
+    ).run('recoverable-media-announcement');
+
+    await expect(
+      harness.ingestor.recoverInterrupted('2020-01-01T00:00:00.000Z')
+    ).resolves.toBe(1);
+
+    expect(mediaFileCheck).toHaveBeenCalledTimes(2);
+    expect(harness.client.database.prepare(
+      'SELECT status FROM announcements WHERE id = ?'
+    ).get('unreadable-media-announcement')).toEqual({ status: 'held_validation_failed' });
+    expect(harness.client.database.prepare(
+      'SELECT COUNT(*) AS count FROM delivery_jobs WHERE announcement_id = ?'
+    ).get('unreadable-media-announcement')).toEqual({ count: 0 });
+    expect(harness.client.database.prepare(
+      'SELECT status FROM announcements WHERE id = ?'
+    ).get('recoverable-media-announcement')).toEqual({ status: 'queued' });
+    expect(harness.client.database.prepare(
+      'SELECT COUNT(*) AS count FROM delivery_jobs WHERE announcement_id = ?'
+    ).get('recoverable-media-announcement')).toEqual({ count: 4 });
+    expect(warning).toHaveBeenCalledWith({
+      announcementId: 'unreadable-media-announcement',
+      errorCode: 'MEDIA_FILE_UNREADABLE'
     }, 'Interrupted image announcement media is unavailable');
     warning.mockRestore();
   });
