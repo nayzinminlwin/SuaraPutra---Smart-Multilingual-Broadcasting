@@ -91,5 +91,5 @@ git diff --check
 
 ## 8. Commit and Follow-up
 
-**Commit:** The fix commit SHA will be recorded in a follow-up documentation update.
+**Commit:** `368a8b94cc42572af15bf6853fa3d087249d4018`
 **Related documentation:** [Baileys integration specification](../../BAILEYS_INTEGRATION_SPEC.md), [architecture](../../architecture.md), and the [QA report](../test/2026-11-28_remediation-plan-independent-qa.md).
