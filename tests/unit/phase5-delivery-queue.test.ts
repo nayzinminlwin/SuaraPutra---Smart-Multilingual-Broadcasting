@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -25,6 +25,7 @@ import {
 } from '../../src/whatsapp/errors.js';
 import { DeliveryRecoveryScheduler } from '../../src/delivery/recovery-scheduler.js';
 import type { AnnouncementInput, SourceMessageInput } from '../../src/shared/types.js';
+import { executeUncertainCommand, parseUncertainCommand } from '../../scripts/uncertain-deliveries.js';
 
 const destinations = {
   ms: '120000000002@g.us',
@@ -572,26 +573,79 @@ describe('Phase 5 delivery queue and dispatcher', () => {
     expect(sendMessage).toHaveBeenCalledOnce();
   });
 
-  it('resolves uncertain jobs to sent or failed_permanent and logs each decision', () => {
+  it('lists uncertain jobs and resolves only verified outcomes with an operator audit', () => {
     const harness = createHarness();
     persist(harness, announcement('manual-resolution', 'source-manual-resolution', 1000));
 
     const sentJob = harness.queue.claimNext('resolution-worker');
     if (!sentJob) throw new Error('Expected a delivery job to claim');
+    const sentAttempt = harness.attemptTracker.startAttempt(sentJob.id);
+    harness.attemptTracker.markAttemptUncertain(
+      sentAttempt.id,
+      sentJob.id,
+      'AMBIGUOUS_TIMEOUT',
+      'Synthetic ambiguous outcome'
+    );
     harness.queue.markFailure(sentJob.id, 'uncertain', 'AMBIGUOUS_TIMEOUT', 'Synthetic ambiguous outcome');
-    expect(() => Reflect.apply(harness.queue.resolveUncertain, harness.queue, [sentJob.id, 'pending']))
-      .toThrow(/Invalid uncertain delivery resolution status/);
-    const resolvedSent = harness.queue.resolveUncertain(sentJob.id, 'sent');
+    expect(harness.queue.listUncertainJobs(1)).toMatchObject([{
+      id: sentJob.id,
+      announcementId: 'manual-resolution',
+      languageCode: 'ms',
+      targetGroupJid: destinations.ms,
+      lastErrorCode: 'AMBIGUOUS_TIMEOUT'
+    }]);
+    expect(() => Reflect.apply(harness.queue.resolveUncertain, harness.queue, [{
+      jobId: sentJob.id,
+      actualStatus: 'pending'
+    }])).toThrow(/resolve only to sent or failed_permanent/);
+    const resolvedSent = harness.queue.resolveUncertain({
+      jobId: sentJob.id,
+      actualStatus: 'sent',
+      operatorId: 'qa-operator',
+      evidenceReference: 'case-2026-001',
+      outgoingMessageId: 'outgoing-message-1'
+    });
     expect(resolvedSent.status).toBe('sent');
     expect(resolvedSent.sentAt).not.toBeNull();
+    expect(resolvedSent.outgoingMessageId).toBe('outgoing-message-1');
+    expect(harness.client.database.prepare(`
+      SELECT status, outgoing_message_id
+      FROM delivery_attempts WHERE id = ?
+    `).get(sentAttempt.id)).toEqual({ status: 'sent', outgoing_message_id: 'outgoing-message-1' });
 
-    expect(() => harness.queue.resolveUncertain(sentJob.id, 'sent')).toThrow(/not uncertain/);
+    expect(() => harness.queue.resolveUncertain({
+      jobId: sentJob.id,
+      actualStatus: 'sent',
+      operatorId: 'qa-operator',
+      evidenceReference: 'case-2026-001'
+    })).toThrow(/not uncertain/);
 
     const failedJob = harness.queue.claimNext('resolution-worker');
     if (!failedJob) throw new Error('Expected another delivery job to claim');
+    const failedAttempt = harness.attemptTracker.startAttempt(failedJob.id);
+    harness.attemptTracker.markAttemptUncertain(
+      failedAttempt.id,
+      failedJob.id,
+      'AMBIGUOUS_TIMEOUT',
+      'Synthetic ambiguous outcome'
+    );
     harness.queue.markFailure(failedJob.id, 'uncertain', 'AMBIGUOUS_TIMEOUT', 'Synthetic ambiguous outcome');
-    const resolvedFailed = harness.queue.resolveUncertain(failedJob.id, 'failed_permanent');
+    const resolvedFailed = harness.queue.resolveUncertain({
+      jobId: failedJob.id,
+      actualStatus: 'failed_permanent',
+      operatorId: 'qa-operator',
+      evidenceReference: 'case-2026-002'
+    });
     expect(resolvedFailed.status).toBe('failed_permanent');
+    expect(resolvedFailed.lastErrorCode).toBe('MANUAL_VERIFIED_NON_DELIVERY');
+    expect(harness.client.database.prepare(`
+      SELECT status, failure_kind, error_code
+      FROM delivery_attempts WHERE id = ?
+    `).get(failedAttempt.id)).toEqual({
+      status: 'failed',
+      failure_kind: 'permanent',
+      error_code: 'MANUAL_VERIFIED_NON_DELIVERY'
+    });
 
     const events = harness.client.database.prepare(`
       SELECT details_json FROM event_logs
@@ -600,10 +654,25 @@ describe('Phase 5 delivery queue and dispatcher', () => {
       ORDER BY id
     `).all(sentJob.id, failedJob.id) as Array<{ details_json: string }>;
     expect(events.map(event => JSON.parse(event.details_json))).toContainEqual(
-      { from: 'uncertain', to: 'sent', resolution: 'manual' }
+      {
+        from: 'uncertain',
+        to: 'sent',
+        resolution: 'manual',
+        resolutionReason: 'delivery_verified',
+        operatorId: 'qa-operator',
+        evidenceReference: 'case-2026-001',
+        outgoingMessageId: 'outgoing-message-1'
+      }
     );
     expect(events.map(event => JSON.parse(event.details_json))).toContainEqual(
-      { from: 'uncertain', to: 'failed_permanent', resolution: 'manual' }
+      {
+        from: 'uncertain',
+        to: 'failed_permanent',
+        resolution: 'manual',
+        resolutionReason: 'non_delivery_verified',
+        operatorId: 'qa-operator',
+        evidenceReference: 'case-2026-002'
+      }
     );
   });
 
@@ -617,10 +686,98 @@ describe('Phase 5 delivery queue and dispatcher', () => {
       throw new Error('Synthetic event persistence failure');
     });
 
-    expect(() => harness.queue.resolveUncertain(job.id, 'sent')).toThrow('Synthetic event persistence failure');
+    expect(() => harness.queue.resolveUncertain({
+      jobId: job.id,
+      actualStatus: 'sent',
+      operatorId: 'qa-operator',
+      evidenceReference: 'case-rollback'
+    })).toThrow('Synthetic event persistence failure');
     expect(harness.client.database.prepare('SELECT status FROM delivery_jobs WHERE id = ?').get(job.id))
       .toEqual({ status: 'uncertain' });
     eventSpy.mockRestore();
+  });
+
+  it('runs the operator CLI against an existing database without creating or migrating one', async () => {
+    const harness = createHarness();
+    persist(harness, announcement('cli-uncertain', 'source-cli-uncertain', 1000));
+    const job = harness.queue.claimNext('cli-worker');
+    if (!job) throw new Error('Expected a delivery job to claim');
+    harness.queue.markFailure(job.id, 'uncertain', 'AMBIGUOUS_TIMEOUT', 'Synthetic ambiguous outcome');
+    const output: string[] = [];
+    const migrationCount = harness.client.database.prepare(
+      'SELECT COUNT(*) AS count FROM _migrations'
+    ).get();
+
+    await expect(executeUncertainCommand(['list', '--limit', '1'], {
+      databasePath: join(harness.directory, 'test.sqlite'),
+      operatorId: 'cli-operator',
+      writeOutput: value => output.push(value)
+    })).resolves.toBe(0);
+    expect(JSON.parse(output[0] ?? '[]')).toMatchObject([{
+      id: job.id,
+      languageCode: 'ms',
+      targetGroupJid: destinations.ms
+    }]);
+    expect(output.join('')).not.toContain('Synthetic ambiguous outcome');
+
+    output.length = 0;
+    await expect(executeUncertainCommand([
+      'resolve', job.id,
+      '--status', 'failed_permanent',
+      '--confirm', job.id,
+      '--evidence-ref', 'case-cli-003'
+    ], {
+      databasePath: join(harness.directory, 'test.sqlite'),
+      operatorId: 'cli-operator',
+      writeOutput: value => output.push(value)
+    })).resolves.toBe(0);
+    expect(JSON.parse(output[0] ?? '{}')).toMatchObject({
+      jobId: job.id,
+      status: 'failed_permanent',
+      operatorId: 'cli-operator',
+      evidenceReference: 'case-cli-003'
+    });
+    expect(harness.client.database.prepare(
+      'SELECT status FROM delivery_jobs WHERE id = ?'
+    ).get(job.id)).toEqual({ status: 'failed_permanent' });
+    expect(harness.client.database.prepare(
+      'SELECT COUNT(*) AS count FROM _migrations'
+    ).get()).toEqual(migrationCount);
+  });
+
+  it('rejects unsafe or incomplete uncertain-delivery CLI commands', () => {
+    expect(() => parseUncertainCommand(['resolve', 'job-1', '--status', 'pending']))
+      .toThrow('--status must be sent or failed_permanent');
+    expect(() => parseUncertainCommand([
+      'resolve', 'job-1',
+      '--status', 'sent',
+      '--confirm', 'different-job',
+      '--evidence-ref', 'case-1'
+    ])).toThrow('--confirm must exactly match');
+    expect(() => parseUncertainCommand([
+      'resolve', 'job-1',
+      '--status', 'failed_permanent',
+      '--confirm', 'job-1',
+      '--evidence-ref', 'case-1',
+      '--outgoing-message-id', 'outgoing-1'
+    ])).toThrow('--outgoing-message-id is allowed only with --status sent');
+    expect(() => parseUncertainCommand(['list', '--limit', '101']))
+      .toThrow('--limit must be an integer between 1 and 100');
+  });
+
+  it('does not create a database when the configured CLI database file is missing', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'suaraputra-missing-ops-db-'));
+    const databasePath = join(directory, 'missing.sqlite');
+    try {
+      await expect(executeUncertainCommand(['list'], {
+        databasePath,
+        operatorId: 'cli-operator',
+        writeOutput: () => undefined
+      })).rejects.toThrow();
+      expect(existsSync(databasePath)).toBe(false);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 
   it('quarantines confirmed sends when sent-state persistence fails', async () => {

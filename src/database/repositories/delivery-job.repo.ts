@@ -27,6 +27,20 @@ export type FailedDeliveryJobSummary = Readonly<{
   updatedAt: string;
 }>;
 
+export type UncertainDeliveryJobSummary = Readonly<{
+  id: string;
+  announcementId: string;
+  announcementSeq: number;
+  sourceTimestampMs: number;
+  languageCode: DeliveryJobInput['languageCode'];
+  targetGroupJid: string;
+  attempts: number;
+  maxAttempts: number;
+  lastErrorCode: string | null;
+  createdAt: string;
+  updatedAt: string;
+}>;
+
 type FailedDeliveryJobRow = {
   id: string;
   announcement_id: string;
@@ -37,6 +51,20 @@ type FailedDeliveryJobRow = {
   max_attempts: number;
   last_error_code: string | null;
   failed_permanently_at: string;
+  created_at: string;
+  updated_at: string;
+};
+
+type UncertainDeliveryJobRow = {
+  id: string;
+  announcement_id: string;
+  announcement_seq: number;
+  source_timestamp_ms: number;
+  language_code: DeliveryJobInput['languageCode'];
+  target_group_jid: string;
+  attempts: number;
+  max_attempts: number;
+  last_error_code: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -143,6 +171,33 @@ export class DeliveryJobRepository {
     }));
   }
 
+  listUncertainJobs(limit: number): UncertainDeliveryJobSummary[] {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+      throw new RangeError('Uncertain-job limit must be an integer between 1 and 100');
+    }
+    const rows = this.client.prepare(`
+      SELECT id, announcement_id, announcement_seq, source_timestamp_ms, language_code,
+        target_group_jid, attempts, max_attempts, last_error_code, created_at, updated_at
+      FROM delivery_jobs
+      WHERE status = 'uncertain'
+      ORDER BY updated_at ASC, id ASC
+      LIMIT ?
+    `).all(limit) as UncertainDeliveryJobRow[];
+    return rows.map((row) => ({
+      id: row.id,
+      announcementId: row.announcement_id,
+      announcementSeq: row.announcement_seq,
+      sourceTimestampMs: row.source_timestamp_ms,
+      languageCode: row.language_code,
+      targetGroupJid: row.target_group_jid,
+      attempts: row.attempts,
+      maxAttempts: row.max_attempts,
+      lastErrorCode: row.last_error_code,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at
+    }));
+  }
+
   pollNext(): Pick<DeliveryJob, 'id'> | null {
     const row = this.client.prepare(`
       SELECT candidate.id
@@ -207,7 +262,8 @@ export class DeliveryJobRepository {
 
   resolveUncertain(
     id: string,
-    actualStatus: Extract<DeliveryStatus, 'sent' | 'failed_permanent'>
+    actualStatus: Extract<DeliveryStatus, 'sent' | 'failed_permanent'>,
+    outgoingMessageId?: string
   ): DeliveryJob {
     if (actualStatus !== 'sent' && actualStatus !== 'failed_permanent') {
       throw new Error(`Invalid uncertain delivery resolution status: ${actualStatus}`);
@@ -215,19 +271,40 @@ export class DeliveryJobRepository {
     const result = this.client.prepare(`
       UPDATE delivery_jobs
       SET status = ?,
+          outgoing_message_id = CASE
+            WHEN ? = 'sent' THEN COALESCE(?, outgoing_message_id)
+            ELSE NULL
+          END,
           sent_at = CASE
             WHEN ? = 'sent' THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-            ELSE sent_at
+            ELSE NULL
           END,
           failed_permanently_at = CASE
             WHEN ? = 'failed_permanent' THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            ELSE NULL
+          END,
+          last_error_code = CASE
+            WHEN ? = 'failed_permanent' THEN 'MANUAL_VERIFIED_NON_DELIVERY'
+            ELSE NULL
+          END,
+          last_error_message = CASE
+            WHEN ? = 'failed_permanent' THEN 'Remote non-delivery verified by operator'
             ELSE NULL
           END,
           lease_owner = NULL,
           lease_expires_at = NULL,
           updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
       WHERE id = ? AND status = 'uncertain'
-    `).run(actualStatus, actualStatus, actualStatus, id);
+    `).run(
+      actualStatus,
+      actualStatus,
+      outgoingMessageId ?? null,
+      actualStatus,
+      actualStatus,
+      actualStatus,
+      actualStatus,
+      id
+    );
     if (result.changes !== 1) {
       const existing = this.findById(id);
       if (!existing) throw new Error(`Delivery job not found: ${id}`);

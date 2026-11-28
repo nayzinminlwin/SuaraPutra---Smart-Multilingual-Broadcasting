@@ -24,7 +24,8 @@ export interface AiTokenUsageInput {
 
 const SAFE_STRING_DETAIL_KEYS = new Set([
   'workerId', 'attemptId', 'decision', 'errorCode', 'failureKind', 'outcome',
-  'status', 'from', 'to', 'resolution', 'outgoingMessageId'
+  'status', 'from', 'to', 'resolution', 'outgoingMessageId', 'operatorId',
+  'evidenceReference', 'resolutionReason'
 ]);
 const SAFE_NUMBER_DETAIL_KEYS = new Set([
   'announcementSeq', 'languageOrder', 'attemptNumber', 'maxAttempts', 'backoffMs',
@@ -45,7 +46,8 @@ const SAFE_DETAIL_VALUES: Readonly<Record<string, ReadonlySet<string>>> = {
   status: SAFE_EVENT_STATES,
   from: SAFE_EVENT_STATES,
   to: SAFE_EVENT_STATES,
-  resolution: new Set(['manual', 'manual_requeue'])
+  resolution: new Set(['manual', 'manual_requeue']),
+  resolutionReason: new Set(['delivery_verified', 'non_delivery_verified'])
 };
 
 export class EventLogRepository {
@@ -119,6 +121,12 @@ function sanitizeEventDetail(key: string, value: unknown): unknown | undefined {
     }
     if (key === 'errorCode') {
       return /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(value) ? value : undefined;
+    }
+    if (key === 'operatorId') {
+      return /^[\p{L}\p{N} ._@\\-]{1,128}$/u.test(value) ? value : undefined;
+    }
+    if (key === 'evidenceReference') {
+      return /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(value) ? value : undefined;
     }
     return SAFE_DETAIL_VALUES[key]?.has(value) ? value : undefined;
   }

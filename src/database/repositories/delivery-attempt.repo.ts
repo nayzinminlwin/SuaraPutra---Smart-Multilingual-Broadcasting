@@ -116,6 +116,31 @@ export class DeliveryAttemptRepository {
     return result.changes;
   }
 
+  resolveUncertainForJob(
+    deliveryJobId: string,
+    actualStatus: Extract<DeliveryAttemptStatus, 'sent' | 'failed'>,
+    outgoingMessageId?: string
+  ): number {
+    const result = actualStatus === 'sent'
+      ? this.client.prepare(`
+          UPDATE delivery_attempts
+          SET status = 'sent', failure_kind = NULL, error_code = NULL,
+              error_message = NULL, outgoing_message_id = COALESCE(?, outgoing_message_id),
+              completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+          WHERE delivery_job_id = ? AND status = 'uncertain'
+        `).run(outgoingMessageId ?? null, deliveryJobId)
+      : this.client.prepare(`
+          UPDATE delivery_attempts
+          SET status = 'failed', failure_kind = 'permanent',
+              error_code = 'MANUAL_VERIFIED_NON_DELIVERY',
+              error_message = 'Remote non-delivery verified by operator',
+              outgoing_message_id = NULL,
+              completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+          WHERE delivery_job_id = ? AND status = 'uncertain'
+        `).run(deliveryJobId);
+    return result.changes;
+  }
+
   private complete(
     id: string,
     status: Extract<DeliveryAttemptStatus, 'sent' | 'failed' | 'uncertain'>,

@@ -12,6 +12,11 @@ import { MessageRouter } from '../routing/message-router.js';
 import type { DeliveryAttemptTracker } from './attempt-tracker.js';
 import type { DeliveryEventLogger } from './event-logger.js';
 import { validateDeliveryTranslations } from './announcement-validator.js';
+import {
+  UncertainDeliveryOperations,
+  type UncertainDeliveryResolution
+} from './uncertain-delivery-operations.js';
+import type { UncertainDeliveryJobSummary } from '../database/repositories/delivery-job.repo.js';
 
 export type QueueAnnouncementInput = AnnouncementReadyPayload;
 
@@ -22,6 +27,7 @@ export type DeliveryQueueServices = Readonly<{
 
 export class DeliveryQueue {
   private readonly router: MessageRouter;
+  private readonly uncertainDeliveryOperations: UncertainDeliveryOperations;
 
   constructor(
     private readonly database: DatabaseClient,
@@ -32,6 +38,12 @@ export class DeliveryQueue {
     private readonly services: DeliveryQueueServices
   ) {
     this.router = new MessageRouter(destinations);
+    this.uncertainDeliveryOperations = new UncertainDeliveryOperations(
+      database,
+      jobs,
+      services.eventLogger,
+      services.attemptTracker
+    );
   }
 
   persistAnnouncement(input: QueueAnnouncementInput): { announcementId: string; jobs: DeliveryJob[] } {
@@ -94,6 +106,10 @@ export class DeliveryQueue {
     return this.jobs.listFailedJobs(limit);
   }
 
+  listUncertainJobs(limit = 50): UncertainDeliveryJobSummary[] {
+    return this.uncertainDeliveryOperations.list(limit);
+  }
+
   requeue(jobId: string): DeliveryJob {
     return this.database.transaction(() => {
       const job = this.jobs.requeue(jobId);
@@ -137,19 +153,8 @@ export class DeliveryQueue {
     );
   }
 
-  resolveUncertain(jobId: string, actualStatus: Extract<DeliveryStatus, 'sent' | 'failed_permanent'>): DeliveryJob {
-    return this.database.transaction(() => {
-      const job = this.jobs.resolveUncertain(jobId, actualStatus);
-      this.services.eventLogger.logJobStateChanged(
-        jobId,
-        'uncertain',
-        actualStatus,
-        actualStatus === 'sent' ? 'INFO' : 'WARN',
-        { resolution: 'manual' }
-      );
-      this.services.attemptTracker.reconcileAnnouncementStatus(jobId);
-      return job;
-    });
+  resolveUncertain(input: UncertainDeliveryResolution): DeliveryJob {
+    return this.uncertainDeliveryOperations.resolve(input);
   }
 
   recoverOrphanedJobs(): number {

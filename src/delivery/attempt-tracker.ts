@@ -101,6 +101,18 @@ export class DeliveryAttemptTracker {
     return recoveredAttempts;
   }
 
+  resolveUncertainAttemptsForJob(
+    jobId: string,
+    actualStatus: 'sent' | 'failed_permanent',
+    outgoingMessageId?: string
+  ): number {
+    return this.attempts.resolveUncertainForJob(
+      jobId,
+      actualStatus === 'sent' ? 'sent' : 'failed',
+      outgoingMessageId
+    );
+  }
+
   reconcileAnnouncementStatus(jobId: string): void {
     this.reconciler.reconcileAnnouncementStatus(jobId);
   }
