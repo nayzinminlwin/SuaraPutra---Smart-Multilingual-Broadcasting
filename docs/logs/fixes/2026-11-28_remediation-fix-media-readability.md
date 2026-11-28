@@ -86,5 +86,5 @@ git diff --check
 
 ## 8. Commit and Follow-up
 
-**Commit:** Pending.
+**Commit:** `76ee4c4bc57fb3a016d47e8813c0dd5650260a7a`
 **Related documentation:** [Architecture](../../architecture.md) and the [QA report](../test/2026-11-28_remediation-plan-independent-qa.md).
