@@ -1,11 +1,10 @@
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
-import { zodToJsonSchema } from 'zod-to-json-schema';
+import { z } from 'zod';
 import type { TranslationPromptType } from './prompts/translation.prompt.js';
 import { TranslationResponseSchema, type TranslationResponse } from './schemas/translation.schema.js';
 
-export const TRANSLATION_RESPONSE_JSON_SCHEMA = zodToJsonSchema(TranslationResponseSchema, {
-  target: 'openApi3',
-  $refStrategy: 'none'
+export const TRANSLATION_RESPONSE_JSON_SCHEMA = z.toJSONSchema(TranslationResponseSchema, {
+  target: 'openapi-3.0'
 });
 
 export interface ModelTokenUsage {

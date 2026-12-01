@@ -277,6 +277,22 @@ live-provider verification remain outstanding.
   part of the same separately authorized major-version migration noted in
   R5-A.
 
+**Follow-up resolution — 2026-12-01:**
+
+- **R5-A resolved for production dependencies:** Zod is now `4.6.7`.
+  `npm audit --omit=dev --json` reports zero production dependency
+  vulnerabilities.
+- **R5-B resolved:** The application now derives the Gemini-facing OpenAPI
+  3.0 schema with Zod's native `z.toJSONSchema()` and no longer directly
+  depends on `zod-to-json-schema`. A focused regression test confirms the
+  nullable translation fields and response schema structure are preserved.
+- **Remaining security follow-up:** The full `npm audit --json` still reports
+  vulnerabilities in development-only Vitest dependencies
+  (`vitest`, `@vitest/mocker`, and `tinypool`). They were not changed as part
+  of this production Zod remediation and should be handled separately.
+- **Verification:** 139 tests passed across 15 files; typecheck and build
+  passed. No live Gemini request was made.
+
 ### R5-C — Rate-limit state is process-local
 
 - **Severity:** Low

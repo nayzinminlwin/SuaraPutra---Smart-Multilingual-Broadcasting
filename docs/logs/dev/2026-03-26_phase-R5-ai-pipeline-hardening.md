@@ -159,3 +159,33 @@ npm audit --omit=dev --json
 **Related documentation:** [Architecture](../../architecture.md),
 [project plan](../../project-plan.md),
 [R1–R8 phase audits](../../audits/remediation-phase-audits.md)
+
+## 10. Post-R5 Security Follow-up — Zod 4
+
+**Date:** 2026-12-01
+**Status:** Implemented and locally verified; no live Gemini request performed
+
+The user authorized the previously deferred major-version security update.
+Zod was upgraded to `4.6.7`, and the deprecated `zod-to-json-schema`
+dependency was removed in favor of native `z.toJSONSchema()` generation.
+The generator targets OpenAPI 3.0 to preserve the existing Gemini-facing
+nullable-field contract. Zod 4's transformed environment-schema default also
+now uses the boolean output value (`false`) rather than the string input value.
+
+**Files changed:** `package.json`, `package-lock.json`,
+`src/ai/model-provider.ts`, `src/config/env.ts`, and the remediation
+plan/audit records. The existing schema regression test passed unchanged.
+
+**Verification:**
+
+- **Passed:** Focused schema/config tests — 3 files, 17 tests.
+- **Passed:** Full suite — 15 files, 139 tests; typecheck; production build.
+- **Passed:** `npm audit --omit=dev --json` — zero production vulnerabilities.
+- **Failed as expected:** Full `npm audit --json` remains nonzero for
+  development-only Vitest dependency advisories; those upgrades are outside
+  this change.
+- **Not run:** Live Gemini structured-output request; the unit test verifies
+  the generated schema shape but not remote provider acceptance.
+
+**Commit:** To be recorded in the completion report.
+**Related audit:** [Remediation phase audits](../../audits/remediation-phase-audits.md)

@@ -374,6 +374,11 @@ npm run typecheck
 
 **Objective:** Eliminate duplicate schema definitions, improve retry behavior, add token tracking, and mitigate prompt injection risks.
 
+**Security follow-up (2026-12-01):** The authorized Zod 4.6.7 upgrade and
+native `z.toJSONSchema()` generation replace the originally planned
+`zod-to-json-schema` dependency. The Gemini-facing OpenAPI 3.0 schema contract
+remains unchanged.
+
 **Audit References:**
 - [03-ai-pipeline.md, Finding 1 -- `IModelProvider.generate()` Returns `unknown`](./03-ai-pipeline.md) [HIGH]
 - [03-ai-pipeline.md, Finding 3 -- Duplicate Response Schema (Zod + JSON Schema)](./03-ai-pipeline.md) [HIGH]
@@ -387,10 +392,12 @@ npm run typecheck
 #### R5.1 Implementation Tasks
 
 1. **Unify duplicate schemas (`src/ai/model-provider.ts`, `src/ai/schemas/translation.schema.ts`):**
-   - Install `zod-to-json-schema` as a dev/runtime dependency.
-   - Define the schema once in Zod (`translation.schema.ts`).
-   - Derive `TRANSLATION_RESPONSE_JSON_SCHEMA` from the Zod schema using `zodToJsonSchema()`.
-   - Remove the manually maintained JSON Schema object.
+   - Use Zod `4.6.7` or later in the 4.x line and define the schema once in
+     Zod (`translation.schema.ts`).
+   - Derive `TRANSLATION_RESPONSE_JSON_SCHEMA` with native
+     `z.toJSONSchema(..., { target: 'openapi-3.0' })`.
+   - Preserve the Gemini-facing nullable-field shape and remove the manually
+     maintained JSON Schema object and deprecated generator dependency.
 
 2. **Type-safe model provider interface (`src/ai/model-provider.ts`):**
    - Change `generate()` return type from `Promise<unknown>` to `Promise<Record<string, unknown>>` at minimum.
@@ -451,7 +458,9 @@ npm run typecheck
 #### R5.4 Risk Notes
 
 - **Low risk** -- the AI module is well-isolated from other subsystems.
-- **`zod-to-json-schema`** -- verify compatibility with the project's Zod version.
+- **Zod/Gemini schema compatibility** -- keep the generated schema covered by
+  a structural regression test; confirm remote provider acceptance in the
+  authorized live-provider verification phase.
 - **Rate limiter** -- ensure it doesn't starve normal ingestion under steady-state load.
 - **Dependency:** None. Can run in parallel with R3 or R4 if needed.
 
