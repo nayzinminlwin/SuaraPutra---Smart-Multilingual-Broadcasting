@@ -464,7 +464,7 @@ The database schema and API boundaries established in Phase 7 are explicitly des
 * **Per-Message Admin Override Actions:**
   1. **`Forward` (for `Skipped` messages):** Bypasses the `< 4.0` AI score filter, forces 4-language translation, and queues delivery jobs to all wired groups.
   2. **`Stop` (for `Queued` / `Processing` messages):** Immediately cancels all `pending` / `retry_wait` delivery jobs for that announcement.
-  3. **`Retry` (for `Errored` messages):** Re-runs AI translation (if `held_validation_failed`) or resets failed/uncertain `delivery_jobs` back to `pending`.
+  3. **`Retry` (for `Errored` messages):** Re-runs AI translation (if `held_validation_failed`) or requeues a `failed_permanent` delivery job through the approved dead-letter workflow. An `uncertain` job must not be reset to `pending`; after verifying the remote outcome, resolve it only as `sent` or `failed_permanent`.
   4. **`Echo / Repeat` (for `Completed` messages):** Creates a fresh broadcast batch to re-send the translated announcement to the destination groups as a reminder.
   5. **`Delete` (for `Completed` messages):** Iterates over the recorded `outgoing_message_id`s in `delivery_jobs` and invokes Baileys `sock.sendMessage(targetGroupJid, { delete: msgKey })` to revoke ("Delete for Everyone") the broadcast across all destination WhatsApp groups.
 

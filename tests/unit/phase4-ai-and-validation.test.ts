@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import pino from 'pino';
 import { AiProcessor } from '../../src/ai/ai-processor.js';
 import { MockModelProvider } from '../../src/ai/model-provider.js';
 import { TranslationValidator } from '../../src/validation/translation-validator.js';
@@ -131,29 +132,35 @@ describe('Phase 4 AI processor and validation', () => {
       [translated(id, 'Announcement https://upm.edu.my')],
       [Object.assign(new Error('Service Unavailable'), { status: 503 }), Object.assign(new Error('Service Unavailable'), { status: 503 })]
     );
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    const result = await new AiProcessor({ provider, sleep: async () => undefined }).process({
+    const logger = pino({ level: 'silent' });
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const result = await new AiProcessor({ provider, logger, sleep: async () => undefined }).process({
       id, type: 'TEXT-MESSAGE', content: 'Announcement https://upm.edu.my'
     });
 
     expect(result.status).toBe('translated');
     expect(result.attempts).toBe(3);
-    expect(warn.mock.calls.filter(([value]) => String(value).includes('CP05_AI_PROCESS:RETRY'))).toHaveLength(2);
+    expect(warn.mock.calls.filter(([, message]) => message === 'AI provider request will retry')).toHaveLength(2);
     warn.mockRestore();
   });
 
-  it('performs one validation regeneration and holds a second invalid response', async () => {
+  it('performs the configured validation regenerations and holds repeated invalid output', async () => {
     const id = 'validation-failure';
     const invalid = translated(id, 'Announcement without the source link');
     const provider = new MockModelProvider([invalid, invalid]);
-    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
-    const result = await new AiProcessor({ provider, sleep: async () => undefined }).process({
+    const logger = pino({ level: 'silent' });
+    const error = vi.spyOn(logger, 'error').mockImplementation(() => undefined);
+    const result = await new AiProcessor({ provider, logger, sleep: async () => undefined }).process({
       id, type: 'TEXT-MESSAGE', content: 'Announcement https://upm.edu.my'
     });
 
     expect(result.status).toBe('held_validation_failed');
-    expect(result.validationAttempts).toBe(2);
-    expect(error.mock.calls.some(([value]) => String(value).includes('CP05_AI_PROCESS:FAILED'))).toBe(true);
+    expect(result.validationAttempts).toBe(3);
+    expect(provider.requests).toHaveLength(3);
+    expect(error).toHaveBeenCalledWith(
+      expect.objectContaining({ errorCount: expect.any(Number) }),
+      'AI translation validation failed'
+    );
     error.mockRestore();
   });
 
@@ -171,16 +178,13 @@ describe('Phase 4 AI processor and validation', () => {
     expect(result.validation?.valid).toBe(false);
   });
 
-  it('holds malformed model output instead of accepting or silently dropping it', async () => {
+  it('rejects malformed model output instead of accepting or silently dropping it', async () => {
     const id = 'malformed-response';
     const provider = new MockModelProvider([{ id, score: 8, English: 'only one field' }]);
-    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const logger = pino({ level: 'silent' });
 
-    await expect(new AiProcessor({ provider, sleep: async () => undefined }).process({
+    await expect(new AiProcessor({ provider, logger, sleep: async () => undefined }).process({
       id, type: 'TEXT-MESSAGE', content: 'Announcement'
     })).rejects.toThrow('Invalid AI response');
-
-    expect(error.mock.calls.some(([value]) => String(value).includes('CP05_AI_PROCESS:FAILED'))).toBe(true);
-    error.mockRestore();
   });
 });

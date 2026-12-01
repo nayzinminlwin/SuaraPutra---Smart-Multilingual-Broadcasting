@@ -51,6 +51,7 @@ describe('remediation R1 foundation fixes', () => {
       AI_PROVIDER: 'mock',
       AI_MODEL: 'test-model',
       AI_API_KEY: 'test-key',
+      AI_RATE_LIMIT_RPM: 10,
       ANNOUNCEMENT_SCORE_THRESHOLD: 4,
       CONTEXT_MAX_MESSAGES: 5,
       CONTEXT_WINDOW_SECONDS: 300,
@@ -63,7 +64,9 @@ describe('remediation R1 foundation fixes', () => {
       BROADCAST_KILL_SWITCH: false,
       WEB_ADMIN_ENABLED: 'false',
       WEB_ADMIN_PORT: 3000,
-      ...overrides
+      ...overrides,
+      MAX_INGESTION_QUEUE_SIZE: overrides.MAX_INGESTION_QUEUE_SIZE ?? 100,
+      CONTENT_DEDUP_WINDOW_SECONDS: overrides.CONTENT_DEDUP_WINDOW_SECONDS ?? 60
     };
   }
 
@@ -108,7 +111,9 @@ describe('remediation R1 foundation fixes', () => {
     new MigrationRunner(applicationDatabase).migrate();
     expect(applicationDatabase.prepare('SELECT version FROM _migrations ORDER BY version').all()).toEqual([
       { version: '001_initial_schema' },
-      { version: '002_delivery_attempts' }
+      { version: '002_delivery_attempts' },
+      { version: '003_remediation' },
+      { version: '004_failed_delivery_requeue' }
     ]);
 
     const migrations = join(directory, 'migrations');

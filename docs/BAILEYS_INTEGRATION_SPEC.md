@@ -392,15 +392,17 @@ than successful or permanently failed.
 It represents provider request acceptance, not a WhatsApp client-emitted
 delivery or read acknowledgement.
 
-The result is accepted only when Baileys returns an outgoing message ID. A
-timeout is ambiguous because the request may have reached WhatsApp.
+The result is accepted only when Baileys returns an outgoing message ID. If
+`socket.sendMessage()` resolves without an ID, the outcome is ambiguous because
+the request may have reached WhatsApp; it must not be automatically retried. A
+timeout is also ambiguous for the same reason.
 
 Send failures are classified as:
 
 - `invalid` for rejected JIDs or payload input
 - `transient` for an unavailable socket or retryable transport failure
 - `permanent` for explicit provider rejection
-- `ambiguous` for timeout after send began
+- `ambiguous` when a send times out or resolves without an outgoing message ID
 
 Ambiguous outcomes are persisted as uncertain and are not blindly retried.
 Successful destination jobs are also not resent after restart.

@@ -1,5 +1,15 @@
 import { LANGUAGE_CODES, type LanguageCode } from './groups.js';
 
+export const LANGUAGE_ORDER: readonly Readonly<{
+  code: LanguageCode;
+  order: 1 | 2 | 3 | 4;
+}>[] = [
+  { code: 'ms', order: 1 },
+  { code: 'en', order: 2 },
+  { code: 'zh-CN', order: 3 },
+  { code: 'ta', order: 4 }
+];
+
 export type LanguageMetadata = Readonly<{
   code: LanguageCode;
   name: string;

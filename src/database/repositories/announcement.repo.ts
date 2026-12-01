@@ -9,6 +9,13 @@ type AnnouncementRow = {
   media_local_path: string | null; media_mime_type: string | null; raw_ai_response_json: string | null;
   announcement_seq: number; created_at: string; updated_at: string;
 };
+
+const ANNOUNCEMENT_COLUMNS = [
+  'id', 'primary_source_message_id', 'source_timestamp_ms', 'classification', 'evaluation_score',
+  'status', 'payload_type', 'media_local_path', 'media_mime_type', 'raw_ai_response_json',
+  'announcement_seq', 'created_at', 'updated_at'
+].join(', ');
+
 function map(row: AnnouncementRow): Announcement {
   return {
     id: row.id, primarySourceMessageId: row.primary_source_message_id,
@@ -25,20 +32,22 @@ export class AnnouncementRepository {
 
   create(input: AnnouncementInput): Announcement {
     try {
-      this.client.prepare(`
+      const row = this.client.prepare(`
         INSERT INTO announcements
         (id, primary_source_message_id, source_timestamp_ms, classification, evaluation_score,
          status, payload_type, media_local_path, media_mime_type, raw_ai_response_json)
         VALUES (@id, @primarySourceMessageId, @sourceTimestampMs, @classification, @evaluationScore,
           @status, @payloadType, @mediaLocalPath, @mediaMimeType, @rawAiResponseJson)
-      `).run({
+        RETURNING ${ANNOUNCEMENT_COLUMNS}
+      `).get({
         id: input.id, primarySourceMessageId: input.primarySourceMessageId,
         sourceTimestampMs: input.sourceTimestampMs, classification: input.classification,
         evaluationScore: input.evaluationScore, status: input.status, payloadType: input.payloadType,
         mediaLocalPath: input.mediaLocalPath ?? null, mediaMimeType: input.mediaMimeType ?? null,
         rawAiResponseJson: input.rawAiResponseJson ?? null
-      });
-      return this.findById(input.id) ?? (() => { throw new Error('Inserted announcement could not be read'); })();
+      }) as AnnouncementRow | undefined;
+      if (!row) throw new Error('Inserted announcement could not be read');
+      return map(row);
     } catch (error) {
       if (error instanceof Error && error.message.includes('UNIQUE constraint failed')) {
         throw new DuplicateRecordError('announcement', input.id);
@@ -59,7 +68,9 @@ export class AnnouncementRepository {
   }
 
   findById(id: string): Announcement | null {
-    const row = this.client.prepare('SELECT * FROM announcements WHERE id = ?').get(id) as AnnouncementRow | undefined;
+    const row = this.client.prepare(
+      `SELECT ${ANNOUNCEMENT_COLUMNS} FROM announcements WHERE id = ?`
+    ).get(id) as AnnouncementRow | undefined;
     return row ? map(row) : null;
   }
 
@@ -93,7 +104,8 @@ export class AnnouncementRepository {
 
   findInterrupted(olderThanIso?: string): Announcement[] {
     const rows = this.client.prepare(`
-      SELECT * FROM announcements
+      SELECT ${ANNOUNCEMENT_COLUMNS}
+      FROM announcements
       WHERE status = 'processing'
         AND (? IS NULL OR updated_at < ?)
       ORDER BY source_timestamp_ms ASC, announcement_seq ASC

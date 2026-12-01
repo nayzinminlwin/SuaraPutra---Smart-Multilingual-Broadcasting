@@ -12,8 +12,15 @@ import {
   type WASocket
 } from '@whiskeysockets/baileys';
 import { createLogger } from '../observability/logger.js';
+import type { AppLogger } from '../observability/logger.js';
 import type { EnvConfig } from '../config/env.js';
-import { WhatsAppAmbiguousTimeoutError, WhatsAppInvalidInputError, WhatsAppPermanentError, WhatsAppTransientError } from './errors.js';
+import {
+  WhatsAppAmbiguousOutcomeError,
+  WhatsAppAmbiguousTimeoutError,
+  WhatsAppInvalidInputError,
+  WhatsAppPermanentError,
+  WhatsAppTransientError
+} from './errors.js';
 import type {
   ConnectionChangeHandler, ConnectionStatus, GroupMetadataSummary, IWhatsAppAdapter,
   InboundMessageHandler, NormalizedInboundMessage, OutboundMessagePayload, SendMessageResult
@@ -23,12 +30,13 @@ import { normalizeUpsert } from './event-normalizer.js';
 import { summarizeGroupMetadata } from './group-metadata.js';
 
 export interface BaileysWhatsAppAdapterOptions {
+  maxReconnectAttempts?: number;
   sendTimeoutMs?: number;
   sleep?: (milliseconds: number) => Promise<void>;
   random?: () => number;
   downloadMedia?: typeof downloadMediaMessage;
   normalizeMessageContent?: typeof normalizeMessageContent;
-  logger?: Pick<ReturnType<typeof createLogger>, 'error' | 'warn' | 'fatal'>;
+  logger?: AppLogger;
 }
 
 export class BaileysWhatsAppAdapter implements IWhatsAppAdapter {
@@ -36,8 +44,10 @@ export class BaileysWhatsAppAdapter implements IWhatsAppAdapter {
   private readonly sendTimeoutMs: number;
   private readonly sleep: (milliseconds: number) => Promise<void>;
   private readonly random: () => number;
+  private readonly maxReconnectAttempts: number;
   private readonly messageHandlers: InboundMessageHandler[] = [];
   private readonly connectionHandlers: ConnectionChangeHandler[] = [];
+  private readonly activeInboundTasks = new Set<Promise<void>>();
   private socket: WASocket | null = null;
   private status: ConnectionStatus = 'close';
   private reconnectAttempt = 0;
@@ -52,6 +62,10 @@ export class BaileysWhatsAppAdapter implements IWhatsAppAdapter {
     this.sendTimeoutMs = options.sendTimeoutMs ?? 30_000;
     this.sleep = options.sleep ?? ((milliseconds) => new Promise(resolve => setTimeout(resolve, milliseconds)));
     this.random = options.random ?? Math.random;
+    this.maxReconnectAttempts = options.maxReconnectAttempts ?? 100;
+    if (!Number.isInteger(this.maxReconnectAttempts) || this.maxReconnectAttempts < 1) {
+      throw new RangeError('maxReconnectAttempts must be a positive integer');
+    }
   }
 
   async connect(): Promise<void> {
@@ -65,8 +79,9 @@ export class BaileysWhatsAppAdapter implements IWhatsAppAdapter {
     this.reconnecting = false;
     const socket = this.socket;
     this.socket = null;
-    if (socket) socket.end(undefined);
     this.setStatus('close');
+    if (socket) socket.end(undefined);
+    await Promise.all(this.activeInboundTasks);
   }
 
   getConnectionStatus(): ConnectionStatus { return this.status; }
@@ -95,11 +110,17 @@ export class BaileysWhatsAppAdapter implements IWhatsAppAdapter {
     try {
       const result = await this.withTimeout(socket.sendMessage(targetGroupJid, content), this.sendTimeoutMs);
       const outgoingMessageId = result?.key?.id;
-      if (!outgoingMessageId) throw new WhatsAppTransientError('WhatsApp returned no outgoing message ID');
+      if (!outgoingMessageId) {
+        throw new WhatsAppAmbiguousOutcomeError('WhatsApp send resolved without an outgoing message ID');
+      }
       const acknowledgedAt = new Date();
       return { outgoingMessageId, acknowledgedAtIso: acknowledgedAt.toISOString() };
     } catch (error) {
-      if (error instanceof WhatsAppAmbiguousTimeoutError || error instanceof WhatsAppTransientError || error instanceof WhatsAppInvalidInputError) throw error;
+      if (
+        error instanceof WhatsAppAmbiguousOutcomeError ||
+        error instanceof WhatsAppTransientError ||
+        error instanceof WhatsAppInvalidInputError
+      ) throw error;
       const statusCode = error instanceof Boom ? error.output.statusCode : undefined;
       if (statusCode === 401 || statusCode === 403) throw new WhatsAppPermanentError('WhatsApp rejected the outbound message', { cause: error });
       throw new WhatsAppTransientError('WhatsApp send failed before acknowledgement', { cause: error });
@@ -116,7 +137,7 @@ export class BaileysWhatsAppAdapter implements IWhatsAppAdapter {
     }
   }
 
-  private async openSocket(): Promise<void> {
+  protected async openSocket(): Promise<void> {
     const { state, saveCreds } = await useMultiFileAuthState(this.config.WHATSAPP_AUTH_DIR);
     const waWebVersion = await fetchLatestWaWebVersion({});
     if (!waWebVersion.isLatest) {
@@ -131,12 +152,15 @@ export class BaileysWhatsAppAdapter implements IWhatsAppAdapter {
     this.socket = socket;
     socket.ev.on('creds.update', saveCreds);
     socket.ev.on('messages.upsert', (upsert) => {
-      if (this.status !== 'open') return;
-      void this.handleUpsert(socket, upsert).catch(error => {
+      if (this.stopped || this.status !== 'open') return;
+      const task = this.handleUpsert(socket, upsert).catch(error => {
         this.logger.error({
           errorCode: error instanceof Error ? error.name : 'WHATSAPP_UPSERT_ERROR'
         }, 'WhatsApp upsert handling failed');
+      }).finally(() => {
+        this.activeInboundTasks.delete(task);
       });
+      this.activeInboundTasks.add(task);
     });
     socket.ev.on('connection.update', (update) => {
       if (update.qr) qrcode.generate(update.qr, { small: true });
@@ -161,7 +185,7 @@ export class BaileysWhatsAppAdapter implements IWhatsAppAdapter {
         const normalized = normalizeUpsert(
           { messages: [{ ...message, message: content }], type: 'notify' },
           buffers,
-          { maxMediaBytes: this.config.MAX_MEDIA_BYTES }
+          { maxMediaBytes: this.config.MAX_MEDIA_BYTES, logger: this.logger }
         );
         for (const item of normalized) {
           for (const handler of this.messageHandlers) await handler(item);
@@ -176,6 +200,7 @@ export class BaileysWhatsAppAdapter implements IWhatsAppAdapter {
   }
 
   private async handleConnectionUpdate(update: { connection?: 'open' | 'connecting' | 'close'; lastDisconnect?: { error?: Error } }): Promise<void> {
+    if (this.stopped) return;
     if (update.connection === 'open') {
       this.reconnectAttempt = 0;
       this.setStatus('open');
@@ -194,15 +219,26 @@ export class BaileysWhatsAppAdapter implements IWhatsAppAdapter {
     await this.scheduleReconnect();
   }
 
-  private async scheduleReconnect(): Promise<void> {
+  protected async scheduleReconnect(): Promise<void> {
     if (this.reconnecting || this.stopped) return;
+    if (this.reconnectAttempt >= this.maxReconnectAttempts) {
+      this.setStatus('close', 'reconnect_limit_reached');
+      this.logger.fatal({
+        attempt: this.reconnectAttempt,
+        maxAttempts: this.maxReconnectAttempts
+      }, 'WhatsApp reconnect limit reached; automatic reconnection halted');
+      return;
+    }
     this.reconnecting = true;
     const delayMs = Math.min(60_000, 1000 * (2 ** this.reconnectAttempt) + Math.floor(this.random() * 1000));
-    this.reconnectAttempt = Math.min(this.reconnectAttempt + 1, 6);
+    this.reconnectAttempt += 1;
     this.logger.warn({ delayMs, attempt: this.reconnectAttempt }, 'WhatsApp reconnect scheduled');
-    await this.sleep(delayMs);
-    this.reconnecting = false;
-    if (!this.stopped) await this.openSocket();
+    try {
+      await this.sleep(delayMs);
+      if (!this.stopped) await this.openSocket();
+    } finally {
+      this.reconnecting = false;
+    }
   }
 
   private setStatus(status: ConnectionStatus, reason?: string): void {

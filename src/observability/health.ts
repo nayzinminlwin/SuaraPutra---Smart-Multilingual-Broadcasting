@@ -1,5 +1,5 @@
 import { mkdir, readdir, stat, unlink } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { EnvConfig } from '../config/env.js';
 import type { DatabaseClient } from '../database/client.js';
 import type { DeliveryJobRepository } from '../database/repositories/delivery-job.repo.js';
@@ -54,20 +54,57 @@ export class HealthMonitor {
     };
   }
 
-  async runRetention(): Promise<{ deletedMediaFiles: number; prunedSourceRows: number }> {
+  async runRetention(): Promise<{
+    deletedMediaFiles: number;
+    prunedEventRows: number;
+    prunedAnnouncementRows: number;
+    prunedSourceRows: number;
+  }> {
     const cutoff = new Date(Date.now() - this.config.DATA_RETENTION_DAYS * 86_400_000);
-    let deletedMediaFiles = 0;
+    const cutoffIso = cutoff.toISOString();
     await mkdir(this.config.MEDIA_STORAGE_DIR, { recursive: true });
+
+    const { prunedEventRows, prunedAnnouncementRows, prunedSourceRows } =
+      this.client.transaction(() => {
+        const prunedEventRows = this.client.prepare(
+          'DELETE FROM event_logs WHERE created_at < ?'
+        ).run(cutoffIso).changes;
+        // partial_failure is deliberately retained; 'failed' is not an announcement status.
+        const prunedAnnouncementRows = this.client.prepare(`
+          DELETE FROM announcements
+          WHERE status IN ('completed', 'ignored') AND created_at < ?
+        `).run(cutoffIso).changes;
+        const prunedSourceRows = this.sources.pruneBefore(cutoffIso);
+        return { prunedEventRows, prunedAnnouncementRows, prunedSourceRows };
+      });
+
+    const referencedMediaPaths = new Set((this.client.database.prepare(`
+      SELECT media_local_path AS path FROM source_messages WHERE media_local_path IS NOT NULL
+      UNION
+      SELECT media_local_path AS path FROM announcements WHERE media_local_path IS NOT NULL
+      UNION
+      SELECT media_local_path AS path FROM delivery_jobs WHERE media_local_path IS NOT NULL
+    `).all() as Array<{ path: string }>).map(({ path }) => resolve(path)));
+
+    let deletedMediaFiles = 0;
     for (const name of await readdir(this.config.MEDIA_STORAGE_DIR)) {
       const path = join(this.config.MEDIA_STORAGE_DIR, name);
       const file = await stat(path);
-      if (file.isFile() && file.mtimeMs < cutoff.getTime()) {
+      if (
+        file.isFile() &&
+        file.mtimeMs < cutoff.getTime() &&
+        !referencedMediaPaths.has(resolve(path))
+      ) {
         await unlink(path);
         deletedMediaFiles += 1;
       }
     }
-    const prunedSourceRows = this.sources.pruneBefore(cutoff.toISOString());
-    return { deletedMediaFiles, prunedSourceRows };
+    return {
+      deletedMediaFiles,
+      prunedEventRows,
+      prunedAnnouncementRows,
+      prunedSourceRows
+    };
   }
 
   recoverDeliveryLeases(): number {

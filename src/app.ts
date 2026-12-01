@@ -7,16 +7,22 @@ import { GeminiModelProvider, MockModelProvider, type IModelProvider } from './a
 import { DatabaseClient } from './database/client.js';
 import { MigrationRunner } from './database/migrator.js';
 import { AnnouncementRepository } from './database/repositories/announcement.repo.js';
+import { DeliveryAttemptRepository } from './database/repositories/delivery-attempt.repo.js';
 import { DeliveryJobRepository } from './database/repositories/delivery-job.repo.js';
 import { EventLogRepository } from './database/repositories/event-log.repo.js';
 import { SourceMessageRepository } from './database/repositories/source-message.repo.js';
 import { TranslationRepository } from './database/repositories/translation.repo.js';
 import { DeliveryDispatcher } from './delivery/dispatcher.js';
+import { DeliveryAttemptTracker } from './delivery/attempt-tracker.js';
+import { DeliveryEventLogger } from './delivery/event-logger.js';
 import { DeliveryQueue } from './delivery/queue.js';
+import { AnnouncementReconciler } from './delivery/reconciler.js';
 import { DeliveryRecoveryScheduler } from './delivery/recovery-scheduler.js';
 import { MessageIngestor, messageIngestorOptionsFromConfig } from './ingestion/message-ingestor.js';
+import { AnnouncementPipeline } from './ingestion/announcement-pipeline.js';
+import { IngestionGatekeeper } from './ingestion/gatekeeper.js';
 import { HealthMonitor } from './observability/health.js';
-import { createLogger, logSafeConfig } from './observability/logger.js';
+import { bootstrapLogger, createLogger, logSafeConfig } from './observability/logger.js';
 import { BaileysWhatsAppAdapter } from './whatsapp/baileys-client.js';
 import { MockWhatsAppAdapter } from './whatsapp/mock-adapter.js';
 import type { IWhatsAppAdapter } from './whatsapp/adapter.js';
@@ -32,14 +38,22 @@ export interface ApplicationDependencies {
   events?: EventLogRepository;
   aiProcessor?: AiProcessor;
   deliveryQueue?: DeliveryQueue;
+  deliveryEventLogger?: DeliveryEventLogger;
+  deliveryAttemptTracker?: DeliveryAttemptTracker;
+  announcementReconciler?: AnnouncementReconciler;
+  ingestionGatekeeper?: IngestionGatekeeper;
+  announcementPipeline?: AnnouncementPipeline;
   adapter?: IWhatsAppAdapter;
 }
 
 const TRACER_MAX_AGE_MS = 5 * 60 * 1000;
 const TRACER_SWEEP_INTERVAL_MS = 60 * 1000;
+const SHUTDOWN_TIMEOUT_MS = 29_000;
+const SHUTDOWN_FORCE_EXIT_MS = 30_000;
 
 export interface ApplicationOptions {
   config?: EnvConfig;
+  logger?: ReturnType<typeof createLogger>;
   adapter?: IWhatsAppAdapter;
   modelProvider?: IModelProvider;
   startDeliveryLoop?: boolean;
@@ -69,6 +83,8 @@ export class SuaraPutraApplication {
   private readonly tracers = new Map<string, TracerEntry>();
   private started = false;
   private startupFailed = false;
+  private stopPromise: Promise<void> | null = null;
+  private activeRetentionPromise: Promise<void> | null = null;
 
   constructor(options: ApplicationOptions = {}) {
     this.options = options;
@@ -117,8 +133,7 @@ export class SuaraPutraApplication {
 
       await runtime.adapter.connect();
       runtime.recovery.start();
-      await this.runRetention();
-      this.retentionTimer = setInterval(() => { void this.runRetention(); }, 24 * 60 * 60 * 1000);
+      this.retentionTimer = setInterval(() => { void this.runRetentionAndTrack(); }, 24 * 60 * 60 * 1000);
       this.retentionTimer.unref?.();
       this.tracerCleanupTimer = setInterval(() => this.evictExpiredTracers(Date.now()), TRACER_SWEEP_INTERVAL_MS);
       this.tracerCleanupTimer.unref?.();
@@ -149,16 +164,30 @@ export class SuaraPutraApplication {
   }
 
   async stop(): Promise<void> {
+    if (this.stopPromise) return this.stopPromise;
     if (!this.started) return;
     this.started = false;
     const runtime = this.requireRuntime();
+    this.stopPromise = this.stopRuntime(runtime);
+    return this.stopPromise;
+  }
+
+  private async stopRuntime(runtime: ApplicationRuntime): Promise<void> {
+    const deadline = Date.now() + SHUTDOWN_TIMEOUT_MS;
     this.clearTimers();
-    const drained = await runtime.dispatcher.stopAndDrain(this.config.DELIVERY_SEND_TIMEOUT_MS);
-    if (!drained) runtime.logger.warn({ timeoutMs: this.config.DELIVERY_SEND_TIMEOUT_MS }, 'Active dispatch did not drain before shutdown');
     runtime.recovery.stop();
-    await runtime.adapter.disconnect();
+    const dispatcherDrain = runtime.dispatcher.stopAndDrain(remainingMs(deadline));
+    if (!(await dispatcherDrain)) throw new Error('Delivery dispatch did not drain before the shutdown deadline');
+    await withTimeout(runtime.adapter.disconnect(), remainingMs(deadline), 'WhatsApp adapter disconnect');
+    const ingestionDrained = await runtime.ingestor.drainAndStop(remainingMs(deadline));
+    if (!ingestionDrained) throw new Error('Ingestion did not drain before the shutdown deadline');
+    const retentionDrain = this.activeRetentionPromise;
+    if (retentionDrain) {
+      await withTimeout(retentionDrain, remainingMs(deadline), 'Data retention task');
+    }
     runtime.database.database.pragma('wal_checkpoint(TRUNCATE)');
     runtime.database.close();
+    await flushLogger(runtime.logger);
   }
 
   getPipelineTracer(announcementId: string): PipelineTracer | undefined {
@@ -176,6 +205,17 @@ export class SuaraPutraApplication {
     }
   }
 
+  private async runRetentionAndTrack(): Promise<void> {
+    if (this.activeRetentionPromise) return this.activeRetentionPromise;
+    const operation = this.runRetention();
+    this.activeRetentionPromise = operation;
+    try {
+      await operation;
+    } finally {
+      if (this.activeRetentionPromise === operation) this.activeRetentionPromise = null;
+    }
+  }
+
   private startDispatchLoop(): void {
     this.dispatchTimer = setInterval(() => {
       void this.dispatcher.dispatchOnce().catch((error: unknown) => {
@@ -185,7 +225,7 @@ export class SuaraPutraApplication {
   }
 
   private createRuntime(): ApplicationRuntime {
-    const logger = createLogger(this.config);
+    const logger = this.options.logger ?? createLogger(this.config);
     logSafeConfig(logger, getSafeConfig(this.config));
     const dependencies = this.options.dependencies ?? {};
     const database = dependencies.database ?? new DatabaseClient(this.config.DATABASE_URL, this.config);
@@ -197,49 +237,77 @@ export class SuaraPutraApplication {
       const jobs = dependencies.jobs ?? new DeliveryJobRepository(database);
       const events = dependencies.events ?? new EventLogRepository(database);
       const destinations = getGroupRouting(this.config);
+      const deliveryEventLogger = dependencies.deliveryEventLogger ?? new DeliveryEventLogger(events, logger);
+      const announcementReconciler = dependencies.announcementReconciler ?? new AnnouncementReconciler(
+        jobs,
+        announcements,
+        deliveryEventLogger,
+        (announcementId) => this.tracers.delete(announcementId)
+      );
+      const deliveryAttemptTracker = dependencies.deliveryAttemptTracker ?? new DeliveryAttemptTracker(
+        database,
+        new DeliveryAttemptRepository(database),
+        jobs,
+        deliveryEventLogger,
+        announcementReconciler
+      );
       const queue = dependencies.deliveryQueue ?? new DeliveryQueue(
         database,
         announcements,
         translations,
         jobs,
         destinations,
-        events,
-        (announcementId) => this.tracers.delete(announcementId)
+        { eventLogger: deliveryEventLogger, attemptTracker: deliveryAttemptTracker }
       );
       const adapter = dependencies.adapter ?? this.options.adapter ?? (
         this.config.WHATSAPP_ADAPTER_MODE === 'baileys'
-          ? new BaileysWhatsAppAdapter(this.config)
-          : new MockWhatsAppAdapter({ maxMediaBytes: this.config.MAX_MEDIA_BYTES })
+          ? new BaileysWhatsAppAdapter(this.config, { logger })
+          : new MockWhatsAppAdapter({ maxMediaBytes: this.config.MAX_MEDIA_BYTES, logger })
       );
       const provider = this.options.modelProvider ?? this.createModelProvider();
       const processor = dependencies.aiProcessor ?? new AiProcessor({
         provider,
         scoreThreshold: this.config.ANNOUNCEMENT_SCORE_THRESHOLD,
+        rateLimitRpm: this.config.AI_RATE_LIMIT_RPM,
+        logger,
         announcements,
         eventLogs: events
       });
-      const ingestor = new MessageIngestor(messageIngestorOptionsFromConfig(this.config, {
+      const ingestorOptions = messageIngestorOptionsFromConfig(this.config, {
         botJidProvider: () => {
           const identities = adapter.getBotIdentities();
           return identities.length > 0 ? identities : adapter.getBotJid();
         },
+        logger,
         sources,
         announcements,
-        deliveryJobs: jobs,
         database,
+        translations,
         aiProcessor: processor,
-        deliveryQueue: queue,
+        onAnnouncementReady: (announcement) => {
+          queue.persistAnnouncement(announcement);
+        },
         onTracer: (announcementId, tracer) => this.storeTracer(announcementId, tracer)
-      }));
+      });
+      const gatekeeper = dependencies.ingestionGatekeeper ?? new IngestionGatekeeper(ingestorOptions);
+      const announcementPipeline = dependencies.announcementPipeline ?? new AnnouncementPipeline(ingestorOptions);
+      const ingestor = new MessageIngestor({
+        ...ingestorOptions,
+        gatekeeper,
+        announcementPipeline
+      });
       const dispatcher = new DeliveryDispatcher({
         adapter,
         queue,
+        attemptTracker: deliveryAttemptTracker,
+        eventLogger: deliveryEventLogger,
         pacingMs: this.config.DELIVERY_PACING_MS,
         killSwitch: this.config.BROADCAST_KILL_SWITCH,
         retryPolicy: undefined,
+        logger,
         tracerForJob: (job) => this.getPipelineTracer(job.announcementId)
       });
-      const recovery = new DeliveryRecoveryScheduler(queue, {
+      const recovery = new DeliveryRecoveryScheduler(queue, deliveryEventLogger, {
         intervalMs: this.config.DELIVERY_POLL_INTERVAL_MS * 60
       });
       const health = new HealthMonitor(database, adapter, jobs, sources, this.config);
@@ -296,14 +364,15 @@ export function createApplication(options: ApplicationOptions = {}): SuaraPutraA
 }
 
 async function main(): Promise<void> {
-  const application = createApplication();
-  const shutdown = async (signal: string) => {
-    console.log(`[APP] ${signal} received; shutting down`);
-    await application.stop();
-  };
-  process.once('SIGINT', () => { void shutdown('SIGINT'); });
-  process.once('SIGTERM', () => { void shutdown('SIGTERM'); });
-  await application.start();
+  const config = parseEnv();
+  const logger = createLogger(config);
+  const application = createApplication({ config, logger });
+  const controller = createShutdownController(application, logger, {
+    exit: (code) => process.exit(code)
+  });
+  process.on('SIGINT', () => { void controller.shutdown('SIGINT'); });
+  process.on('SIGTERM', () => { void controller.shutdown('SIGTERM'); });
+  await controller.startup;
 }
 
 const isDirectRun = process.argv[1]
@@ -311,5 +380,94 @@ const isDirectRun = process.argv[1]
   : false;
 
 if (isDirectRun) {
-  void main();
+  void main().catch((error: unknown) => {
+    bootstrapLogger.fatal({
+      errorCode: error instanceof Error ? error.name : 'STARTUP_ERROR'
+    }, 'Application startup failed');
+    process.exit(1);
+  });
+}
+
+export interface ShutdownControllerOptions {
+  hardDeadlineMs?: number;
+  setTimeout?: (handler: () => void, timeoutMs: number) => ReturnType<typeof setTimeout>;
+  clearTimeout?: (timer: ReturnType<typeof setTimeout>) => void;
+  exit?: (code: number) => void;
+}
+
+export function createShutdownController(
+  application: Pick<SuaraPutraApplication, 'start' | 'stop'>,
+  logger: ReturnType<typeof createLogger>,
+  options: ShutdownControllerOptions = {}
+): {
+  startup: Promise<void>;
+  shutdown: (signal: 'SIGINT' | 'SIGTERM') => Promise<void>;
+} {
+  const hardDeadlineMs = options.hardDeadlineMs ?? SHUTDOWN_FORCE_EXIT_MS;
+  const setTimeoutFn = options.setTimeout ?? setTimeout;
+  const clearTimeoutFn = options.clearTimeout ?? clearTimeout;
+  const exit = options.exit ?? ((code: number) => process.exit(code));
+  const startup = application.start();
+  let shutdownPromise: Promise<void> | null = null;
+  let exitRequested = false;
+
+  const shutdown = (signal: 'SIGINT' | 'SIGTERM'): Promise<void> => {
+    if (shutdownPromise) return shutdownPromise;
+    logger.info({ signal }, 'Shutdown signal received');
+    let forceExitTimer: ReturnType<typeof setTimeout> | undefined;
+    forceExitTimer = setTimeoutFn(() => {
+      if (exitRequested) return;
+      exitRequested = true;
+      logger.fatal({ timeoutMs: hardDeadlineMs }, 'Shutdown deadline exceeded');
+      exit(1);
+    }, hardDeadlineMs);
+    shutdownPromise = (async () => {
+      try {
+        await startup;
+        await application.stop();
+        if (exitRequested) return;
+        await flushLogger(logger);
+        if (exitRequested) return;
+        exitRequested = true;
+        exit(0);
+      } catch (error) {
+        if (!exitRequested) {
+          exitRequested = true;
+          logger.error({
+            errorCode: error instanceof Error ? error.name : 'SHUTDOWN_ERROR'
+          }, 'Application shutdown failed');
+          exit(1);
+        }
+      } finally {
+        if (forceExitTimer) clearTimeoutFn(forceExitTimer);
+      }
+    })();
+    return shutdownPromise;
+  };
+
+  return { startup, shutdown };
+}
+
+function remainingMs(deadline: number): number {
+  return Math.max(0, deadline - Date.now());
+}
+
+async function withTimeout<T>(operation: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      operation,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} did not complete before the shutdown deadline`)), timeoutMs);
+      })
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function flushLogger(logger: ReturnType<typeof createLogger>): Promise<void> {
+  return new Promise((resolve, reject) => {
+    logger.flush((error) => error ? reject(error) : resolve());
+  });
 }

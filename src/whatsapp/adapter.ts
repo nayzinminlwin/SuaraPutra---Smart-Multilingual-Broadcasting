@@ -69,6 +69,7 @@ export type ConnectionChangeHandler = (status: ConnectionStatus, reason?: string
 
 export interface IWhatsAppAdapter {
   connect(): Promise<void>;
+  /** Stops new inbound events and waits for callbacks already in progress. */
   disconnect(): Promise<void>;
   getConnectionStatus(): ConnectionStatus;
   getBotJid(): string | null;

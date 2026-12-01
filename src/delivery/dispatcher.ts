@@ -7,17 +7,23 @@ import { DeliveryValidationError } from '../shared/errors.js';
 import { WhatsAppAmbiguousTimeoutError, WhatsAppPermanentError, WhatsAppTransientError } from '../whatsapp/errors.js';
 import { RetryPolicy } from './retry-policy.js';
 import { DeliveryQueue } from './queue.js';
+import type { DeliveryAttemptTracker } from './attempt-tracker.js';
+import type { DeliveryEventLogger } from './event-logger.js';
+import { silentLogger, type AppLogger } from '../observability/logger.js';
 
 type MediaCacheEntry = { path: string; buffer: Buffer };
 
 export interface DispatcherOptions {
   adapter: IWhatsAppAdapter;
   queue: DeliveryQueue;
+  attemptTracker: DeliveryAttemptTracker;
+  eventLogger: DeliveryEventLogger;
   pacingMs?: number;
   killSwitch?: boolean;
   retryPolicy?: RetryPolicy;
   readMedia?: (path: string) => Promise<Buffer>;
   tracerForJob?: (job: DeliveryJob) => PipelineTracer | undefined;
+  logger?: AppLogger;
 }
 
 export class DeliveryDispatcher {
@@ -48,6 +54,7 @@ export class DeliveryDispatcher {
   }
 
   async stopAndDrain(timeoutMs: number): Promise<boolean> {
+    // This dispatcher is permanently stopped; create a new instance to resume dispatching.
     this.stopping = true;
     const active = this.activeDispatchPromise;
     if (!active) return true;
@@ -78,7 +85,7 @@ export class DeliveryDispatcher {
     let sendAcknowledged = false;
     let outgoingMessageId: string | null = null;
     try {
-      attempt = this.options.queue.startAttempt(job.id, job.attempts);
+      attempt = this.options.attemptTracker.startAttempt(job.id);
       tracer?.startCheckpoint('CP08_MSG_RECONSTRUCT');
       const reconstructed = await this.reconstruct(job);
       const payload = reconstructed.payload;
@@ -93,14 +100,14 @@ export class DeliveryDispatcher {
       outgoingMessageId = result.outgoingMessageId;
       const durationUs = Number((process.hrtime.bigint() - dispatchStarted) / 1000n);
       tracer?.endCheckpoint(dispatchCheckpoint, { durationUs });
-      this.options.queue.markAttemptSent(attempt.id, job.id, result.outgoingMessageId);
+      this.options.attemptTracker.markAttemptSent(attempt.id, job.id, result.outgoingMessageId);
       if (job.languageOrder === 4) {
         this.mediaCache.delete(job.announcementId);
         acknowledgedAtIso = result.acknowledgedAtIso;
       }
     } catch (error) {
       if (sendAcknowledged && attempt) {
-        this.options.queue.recordPostSendPersistenceFailure(
+        this.options.eventLogger.logPostSendPersistenceFailure(
           job.id,
           attempt.id,
           outgoingMessageId ?? 'unknown',
@@ -112,9 +119,13 @@ export class DeliveryDispatcher {
       const errorCode = error instanceof Error ? error.name : 'DELIVERY_ERROR';
       tracer?.recordCheckpointFailure('CP08_MSG_RECONSTRUCT', errorCode, { jobId: job.id });
       tracer?.recordCheckpointFailure(dispatchCheckpoint, errorCode, { jobId: job.id });
-      if (tracer) console.error(`[TRACE:${tracer.traceId}] dispatch failed`, { jobId: job.id });
+      (this.options.logger ?? silentLogger).error({
+        ...(tracer ? { traceId: tracer.traceId } : {}),
+        jobId: job.id,
+        errorCode
+      }, 'Delivery dispatch failed');
       const decision = this.retryPolicy.decide(job, error);
-      this.options.queue.recordRetryDecision(job, decision, attempt?.id);
+      this.options.eventLogger.logRetryDecision(job, decision, attempt?.id);
       if (decision.status === 'retry_wait') {
         tracer?.logRetryOrWarning(
           'CP09_DISPATCH',
@@ -133,7 +144,7 @@ export class DeliveryDispatcher {
           decision.nextAttemptAt
         );
       } else if (decision.status === 'uncertain') {
-        this.options.queue.markAttemptUncertainAndJobUncertain(
+        this.options.attemptTracker.markAttemptUncertainAndJobUncertain(
           attempt.id, job.id, decision.code, decision.message
         );
       } else {
@@ -142,7 +153,7 @@ export class DeliveryDispatcher {
           : error instanceof WhatsAppPermanentError
             ? 'permanent'
             : 'invalid';
-        this.options.queue.markAttemptFailedAndJobFailure(
+        this.options.attemptTracker.markAttemptFailedAndJobFailure(
           attempt.id,
           job.id,
           decision.status,
@@ -153,16 +164,16 @@ export class DeliveryDispatcher {
         );
       }
       if (job.languageOrder === 4) this.mediaCache.delete(job.announcementId);
-      return 'failed';
+      return decision.status === 'uncertain' ? 'uncertain' : 'failed';
     }
     if (acknowledgedAtIso !== null) {
       try {
         tracer?.finalizeJourney(Date.parse(acknowledgedAtIso));
       } catch (error) {
-        console.error('[DELIVERY_JOURNEY_FINALIZATION_FAILED]', {
+        (this.options.logger ?? silentLogger).error({
           jobId: job.id,
           errorCode: error instanceof Error ? error.name : 'JOURNEY_FINALIZATION_ERROR'
-        });
+        }, 'Delivery journey finalization failed');
         throw error;
       }
     }
@@ -195,7 +206,7 @@ export class DeliveryDispatcher {
     if (!job.mediaLocalPath || !job.mediaMimeType) {
       throw new Error(`Delivery job ${job.id} has incomplete media payload`);
     }
-    if (job.textContent != null && (job.textContent.trim().length === 0 || job.textContent.length > 4096)) {
+    if (job.textContent != null && job.textContent.trim().length > 0 && job.textContent.length > 4096) {
       throw new DeliveryValidationError(`Delivery job ${job.id} has invalid caption content`);
     }
     let entry = this.mediaCache.get(job.announcementId);
@@ -210,7 +221,7 @@ export class DeliveryDispatcher {
         type: 'IMAGE',
         imageBuffer: entry.buffer,
         mimeType: job.mediaMimeType,
-        ...(job.textContent ? { caption: job.textContent } : {})
+        ...(job.textContent?.trim() ? { caption: job.textContent } : {})
       },
       mediaCache
     };

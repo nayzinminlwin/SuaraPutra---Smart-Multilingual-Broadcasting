@@ -41,10 +41,12 @@ export class MockWhatsAppAdapter implements IWhatsAppAdapter {
   private status: ConnectionStatus = 'close';
   private readonly messageHandlers: InboundMessageHandler[] = [];
   private readonly connectionHandlers: ConnectionChangeHandler[] = [];
+  private readonly activeInboundTasks = new Set<Promise<void>>();
   private readonly outbox: SentMessage[] = [];
   private readonly options: Required<Pick<MockWhatsAppAdapterOptions, 'maxMediaBytes' | 'latencyMs'>> &
     Omit<MockWhatsAppAdapterOptions, 'maxMediaBytes' | 'latencyMs'>;
   private sendCount = 0;
+  private receivingStopped = false;
   private readonly logger: pino.Logger;
 
   constructor(options: MockWhatsAppAdapterOptions = {}) {
@@ -53,13 +55,16 @@ export class MockWhatsAppAdapter implements IWhatsAppAdapter {
   }
 
   async connect(): Promise<void> {
+    this.receivingStopped = false;
     this.status = 'open';
     this.connectionHandlers.forEach(handler => handler(this.status));
   }
 
   async disconnect(): Promise<void> {
+    this.receivingStopped = true;
     this.status = 'close';
     this.connectionHandlers.forEach(handler => handler(this.status));
+    await Promise.all(this.activeInboundTasks);
   }
 
   getConnectionStatus(): ConnectionStatus { return this.status; }
@@ -73,9 +78,21 @@ export class MockWhatsAppAdapter implements IWhatsAppAdapter {
   onConnectionChange(handler: ConnectionChangeHandler): void { this.connectionHandlers.push(handler); }
 
   async injectSyntheticUpsert(rawPayload: unknown, mediaBuffers: Readonly<Record<string, Buffer>> = {}): Promise<void> {
-    const messages = normalizeUpsert(rawPayload, mediaBuffers, { maxMediaBytes: this.options.maxMediaBytes });
-    for (const message of messages) {
-      for (const handler of this.messageHandlers) await handler(message);
+    if (this.receivingStopped) return;
+    const messages = normalizeUpsert(rawPayload, mediaBuffers, {
+      maxMediaBytes: this.options.maxMediaBytes,
+      logger: this.logger
+    });
+    const task = (async () => {
+      for (const message of messages) {
+        for (const handler of this.messageHandlers) await handler(message);
+      }
+    })();
+    this.activeInboundTasks.add(task);
+    try {
+      await task;
+    } finally {
+      this.activeInboundTasks.delete(task);
     }
   }
 

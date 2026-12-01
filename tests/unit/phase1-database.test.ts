@@ -7,6 +7,7 @@ import { MigrationRunner } from '../../src/database/migrator.js';
 import { AnnouncementRepository } from '../../src/database/repositories/announcement.repo.js';
 import { DeliveryJobRepository } from '../../src/database/repositories/delivery-job.repo.js';
 import { DeliveryAttemptRepository } from '../../src/database/repositories/delivery-attempt.repo.js';
+import { EventLogRepository } from '../../src/database/repositories/event-log.repo.js';
 import { SourceMessageRepository } from '../../src/database/repositories/source-message.repo.js';
 import { DuplicateRecordError } from '../../src/shared/errors.js';
 import type { AnnouncementInput, DeliveryJobInput, SourceMessageInput } from '../../src/shared/types.js';
@@ -143,13 +144,14 @@ describe('Phase 1 SQLite persistence', () => {
       "SELECT version FROM _migrations ORDER BY version"
     ).all()).toEqual([
       { version: '001_initial_schema' },
-      { version: '002_delivery_attempts' }
+      { version: '002_delivery_attempts' },
+      { version: '003_remediation' },
+      { version: '004_failed_delivery_requeue' }
     ]);
 
     const first = attempts.start({
       id: 'attempt-1',
-      deliveryJobId: 'job-attempt',
-      attemptNumber: 1
+      deliveryJobId: 'job-attempt'
     });
 
     expect(first.status).toBe('started');
@@ -158,8 +160,7 @@ describe('Phase 1 SQLite persistence', () => {
 
     const second = attempts.start({
       id: 'attempt-2',
-      deliveryJobId: 'job-attempt',
-      attemptNumber: 2
+      deliveryJobId: 'job-attempt'
     });
     expect(attempts.markSent('attempt-2', 'outgoing-2').outgoingMessageId).toBe('outgoing-2');
     expect(attempts.listForJob('job-attempt').map((attempt) => attempt.attemptNumber))
@@ -186,21 +187,42 @@ describe('Phase 1 SQLite persistence', () => {
       'announcement-upgrade', persistedSource.id, 1000
     ));
     jobs.insert(job('job-upgrade', createdAnnouncement.id, createdAnnouncement.announcementSeq, 1000, 1));
+    const failedJob = jobs.insert(job(
+      'job-upgrade-failed', createdAnnouncement.id, createdAnnouncement.announcementSeq, 1000, 2
+    ));
+    client.prepare(`
+      UPDATE delivery_jobs
+      SET status = 'failed_permanent', attempts = 3, last_error_code = 'LEGACY_FAILURE',
+          updated_at = '2026-11-20T11:00:00.000Z'
+      WHERE id = ?
+    `).run(failedJob.id);
 
     new MigrationRunner(client).migrate();
 
     expect(client.database.prepare(
       'SELECT id, status FROM delivery_jobs WHERE id = ?'
     ).get('job-upgrade')).toEqual({ id: 'job-upgrade', status: 'pending' });
+    expect(client.database.prepare(`
+      SELECT status, attempts, last_error_code, failed_permanently_at
+      FROM delivery_jobs
+      WHERE id = ?
+    `).get(failedJob.id)).toEqual({
+      status: 'failed_permanent',
+      attempts: 3,
+      last_error_code: 'LEGACY_FAILURE',
+      failed_permanently_at: '2026-11-20T11:00:00.000Z'
+    });
     expect(client.database.prepare(
       "SELECT version FROM _migrations ORDER BY version"
     ).all()).toEqual([
       { version: '001_initial_schema' },
-      { version: '002_delivery_attempts' }
+      { version: '002_delivery_attempts' },
+      { version: '003_remediation' },
+      { version: '004_failed_delivery_requeue' }
     ]);
   });
 
-  it('rejects duplicate attempt numbers and prevents reopening a closed attempt', () => {
+  it('allocates increasing attempt history and prevents duplicate IDs or reopening a closed attempt', () => {
     const client = createDatabase();
     const sources = new SourceMessageRepository(client);
     const announcements = new AnnouncementRepository(client);
@@ -214,19 +236,72 @@ describe('Phase 1 SQLite persistence', () => {
       'job-duplicate-attempt', createdAnnouncement.id, createdAnnouncement.announcementSeq, 1000, 1
     ));
 
-    attempts.start({
+    const first = attempts.start({
       id: 'attempt-duplicate-1',
-      deliveryJobId: 'job-duplicate-attempt',
-      attemptNumber: 1
+      deliveryJobId: 'job-duplicate-attempt'
     });
-    expect(() => attempts.start({
+    const second = attempts.start({
       id: 'attempt-duplicate-2',
-      deliveryJobId: 'job-duplicate-attempt',
-      attemptNumber: 1
+      deliveryJobId: 'job-duplicate-attempt'
+    });
+    expect([first.attemptNumber, second.attemptNumber]).toEqual([1, 2]);
+    expect(() => attempts.start({
+      id: 'attempt-duplicate-1',
+      deliveryJobId: 'job-duplicate-attempt'
     })).toThrow(DuplicateRecordError);
     attempts.markUncertain('attempt-duplicate-1', 'ambiguous', 'TIMEOUT', 'Synthetic timeout');
     expect(() => attempts.markSent('attempt-duplicate-1', 'late-outgoing')).toThrow(
       'Started delivery attempt not found'
     );
+  });
+
+  it('persists only allowlisted event details and drops message content and group identifiers', () => {
+    const client = createDatabase();
+    const events = new EventLogRepository(client);
+    const eventId = events.append({
+      eventType: 'SYNTHETIC_FAILURE',
+      level: 'ERROR',
+      details: {
+        attemptId: '4a62f922-17ac-4636-8e02-9d6fdb0e74c8',
+        workerId: 'dispatcher-c88c317c-b67f-4b9e-9fd8-50a9b50f8609',
+        errorCode: 'HTTP_503',
+        status: 503,
+        errorCount: 2,
+        message: 'A source announcement with a private phone number',
+        errors: ['https://private.example/registration'],
+        targetGroupJid: '60123456789@g.us',
+        nested: { content: 'must not persist' }
+      }
+    });
+
+    const row = client.database.prepare(
+      'SELECT details_json FROM event_logs WHERE id = ?'
+    ).get(eventId) as { details_json: string };
+    expect(JSON.parse(row.details_json)).toEqual({
+      attemptId: '4a62f922-17ac-4636-8e02-9d6fdb0e74c8',
+      workerId: 'dispatcher-c88c317c-b67f-4b9e-9fd8-50a9b50f8609',
+      errorCode: 'HTTP_503',
+      status: 503,
+      errorCount: 2
+    });
+
+    const unsafeEventId = events.append({
+      eventType: 'UNSAFE_CORRELATION_ID',
+      level: 'INFO',
+      details: {
+        workerId: '60123456789',
+        attemptId: 'source-message-id',
+        errorCode: '60123456789',
+        decision: 'https://private.example/path',
+        from: '60123456789',
+        to: 'https://private.example',
+        outgoingMessageId: '60123456789',
+        resolution: 'manual'
+      }
+    });
+    const unsafeRow = client.database.prepare(
+      'SELECT details_json FROM event_logs WHERE id = ?'
+    ).get(unsafeEventId) as { details_json: string };
+    expect(JSON.parse(unsafeRow.details_json)).toEqual({ resolution: 'manual' });
   });
 });

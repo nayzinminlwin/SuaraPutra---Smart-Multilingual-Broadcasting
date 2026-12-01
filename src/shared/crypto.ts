@@ -9,5 +9,6 @@ export function newId(): string {
 }
 
 export function deterministicId(...parts: string[]): string {
+  // The 128-bit prefix keeps IDs compact; its birthday-bound collision scale is far beyond expected volume.
   return sha256Hex(parts.join('\u001f')).slice(0, 32);
 }

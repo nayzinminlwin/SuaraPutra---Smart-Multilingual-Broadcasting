@@ -2,6 +2,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import pino from 'pino';
 import { createApplication } from '../../src/app.js';
 import { MockModelProvider } from '../../src/ai/model-provider.js';
 import { MockWhatsAppAdapter } from '../../src/whatsapp/mock-adapter.js';
@@ -36,12 +37,15 @@ describe('Phase 6 end-to-end pipeline', () => {
       WHATSAPP_MALAY_GROUP_JID: destinations.ms, WHATSAPP_ENGLISH_GROUP_JID: destinations.en,
       WHATSAPP_MANDARIN_GROUP_JID: destinations['zh-CN'], WHATSAPP_TAMIL_GROUP_JID: destinations.ta,
       AI_PROVIDER: 'mock', AI_MODEL: 'test-model', AI_API_KEY: 'test-key',
+      AI_RATE_LIMIT_RPM: 10,
       ANNOUNCEMENT_SCORE_THRESHOLD: 4, CONTEXT_MAX_MESSAGES: 5, CONTEXT_WINDOW_SECONDS: 300,
       MAX_CONCURRENT_INGESTIONS: 1, MAX_MEDIA_BYTES: 1024 * 1024,
       DELIVERY_POLL_INTERVAL_MS: 200, DELIVERY_PACING_MS: 0, DELIVERY_SEND_TIMEOUT_MS: 5000,
       DATA_RETENTION_DAYS: 14, BROADCAST_KILL_SWITCH: false,
       WEB_ADMIN_ENABLED: 'false', WEB_ADMIN_PORT: 3000,
-      ...overrides
+      ...overrides,
+      MAX_INGESTION_QUEUE_SIZE: overrides.MAX_INGESTION_QUEUE_SIZE ?? 100,
+      CONTENT_DEDUP_WINDOW_SECONDS: overrides.CONTENT_DEDUP_WINDOW_SECONDS ?? 60
     };
   }
 
@@ -84,7 +88,7 @@ describe('Phase 6 end-to-end pipeline', () => {
 
     const retention = vi.spyOn(HealthMonitor.prototype, 'runRetention');
     await app.start();
-    expect(retention).toHaveBeenCalledTimes(1);
+    expect(retention).not.toHaveBeenCalled();
     for (let fixture = 1; fixture <= 11; fixture += 1) {
       const fixtureName = `${String(fixture).padStart(2, '0')}_`;
       const file = (await import('node:fs/promises')).readdir(join(process.cwd(), 'tests', 'fixtures', 'baileys-events'))
@@ -220,10 +224,11 @@ describe('Phase 6 end-to-end pipeline', () => {
     const directory = mkdtempSync(join(tmpdir(), 'suaraputra-e2e-05-'));
     directories.push(directory);
     const model = new MockModelProvider([validResponse]);
-    const adapter = new MockWhatsAppAdapter();
-    const app = createApplication({ config: config(directory), adapter, modelProvider: model, startDeliveryLoop: false });
+    const logger = pino({ level: 'silent' });
+    const adapter = new MockWhatsAppAdapter({ logger });
+    const app = createApplication({ config: config(directory), adapter, modelProvider: model, startDeliveryLoop: false, logger });
     applications.push(app);
-    const summaryLog = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const summaryLog = vi.spyOn(logger, 'info').mockImplementation(() => undefined);
     try {
       await app.start();
       await adapter.injectSyntheticUpsert(textUpsert('journey', 1, 'Journey https://upm.edu.my/journey'));
@@ -242,8 +247,8 @@ describe('Phase 6 end-to-end pipeline', () => {
       ]));
       expect(app.getPipelineTracer(announcement.id)).toBeUndefined();
       expect(summaryLog).toHaveBeenCalledWith(
-        expect.stringContaining('[JOURNEY_SUMMARY]'),
-        expect.objectContaining({ totalPipelineUs: expect.any(Number) })
+        expect.objectContaining({ totalPipelineUs: expect.any(Number) }),
+        'Pipeline journey completed'
       );
     } finally {
       summaryLog.mockRestore();
@@ -282,5 +287,72 @@ describe('Phase 6 end-to-end pipeline', () => {
     await dispatch;
     expect(adapter.sendCompleted).toBe(true);
     expect(adapter.disconnectedAfterSend).toBe(true);
+  });
+
+  it('E2E-07 keeps SQLite open until active ingestion completes during shutdown', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'suaraputra-e2e-07-'));
+    directories.push(directory);
+    let markModelStarted: (() => void) | undefined;
+    let releaseModel: (() => void) | undefined;
+    const modelStarted = new Promise<void>((resolve) => { markModelStarted = resolve; });
+    const modelRelease = new Promise<void>((resolve) => { releaseModel = resolve; });
+    const model = new MockModelProvider([async (request: ModelGenerateRequest) => {
+      markModelStarted?.();
+      await modelRelease;
+      return validResponse(request);
+    }]);
+    class TrackingAdapter extends MockWhatsAppAdapter {
+      disconnectCompleted = false;
+
+      override async disconnect(): Promise<void> {
+        await super.disconnect();
+        this.disconnectCompleted = true;
+      }
+    }
+    const adapter = new TrackingAdapter();
+    const app = createApplication({ config: config(directory), adapter, modelProvider: model, startDeliveryLoop: false });
+    applications.push(app);
+    await app.start();
+
+    const inbound = adapter.injectSyntheticUpsert(
+      textUpsert('shutdown-ingestion', 1, 'Shutdown ingestion https://upm.edu.my/notice')
+    );
+    await modelStarted;
+    let stopResolved = false;
+    const stopping = app.stop().then(() => { stopResolved = true; });
+    await Promise.resolve();
+
+    expect(stopResolved).toBe(false);
+    expect(adapter.disconnectCompleted).toBe(false);
+    expect(adapter.getConnectionStatus()).toBe('close');
+    expect(app.database.database.prepare(
+      "SELECT COUNT(*) AS count FROM source_messages WHERE message_id = 'shutdown-ingestion'"
+    ).get()).toEqual({ count: 1 });
+
+    releaseModel?.();
+    await Promise.all([inbound, stopping]);
+    expect(adapter.disconnectCompleted).toBe(true);
+    expect(app.database.database.open).toBe(false);
+  });
+
+  it('E2E-08 leaves SQLite open when an active dispatch cannot drain', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'suaraputra-e2e-08-'));
+    directories.push(directory);
+    const app = createApplication({
+      config: config(directory),
+      adapter: new MockWhatsAppAdapter(),
+      modelProvider: new MockModelProvider([validResponse]),
+      startDeliveryLoop: false
+    });
+    await app.start();
+    vi.spyOn(app.dispatcher, 'stopAndDrain').mockResolvedValue(false);
+
+    try {
+      await expect(app.stop()).rejects.toThrow('Delivery dispatch did not drain');
+      expect(app.database.database.prepare('SELECT 1 AS alive').get()).toEqual({ alive: 1 });
+    } finally {
+      await app.adapter.disconnect();
+      app.database.close();
+    }
   });
 });

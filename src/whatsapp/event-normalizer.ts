@@ -1,5 +1,6 @@
-import { WhatsAppInvalidInputError } from './errors.js';
+import { MediaSizeExceededError, WhatsAppInvalidInputError } from './errors.js';
 import { PipelineTracer } from '../observability/telemetry.js';
+import { silentLogger, type AppLogger } from '../observability/logger.js';
 import { BufferJSON } from '@whiskeysockets/baileys';
 import { normalizeUserJid } from './adapter.js';
 import type { NormalizedInboundMessage, SupportedMessageKind } from './adapter.js';
@@ -9,6 +10,7 @@ type JsonRecord = Record<string, unknown>;
 export interface NormalizerOptions {
   maxMediaBytes: number;
   allowAppend?: boolean;
+  logger?: AppLogger;
 }
 
 const isRecord = (value: unknown): value is JsonRecord =>
@@ -91,12 +93,15 @@ function normalizeMessage(
   if (text !== null) kind = 'TEXT';
   if (image) {
     const declaredLength = image.fileLength === undefined ? null : Number(image.fileLength);
-    if (declaredLength !== null && (!Number.isFinite(declaredLength) || declaredLength > options.maxMediaBytes)) {
-      throw new WhatsAppInvalidInputError(`Image exceeds configured media limit for message ${messageId}`);
+    if (declaredLength !== null && !Number.isFinite(declaredLength)) {
+      throw new WhatsAppInvalidInputError(`Image size is invalid for message ${messageId}`);
+    }
+    if (declaredLength !== null && declaredLength > options.maxMediaBytes) {
+      throw new MediaSizeExceededError(`Image exceeds configured media limit for message ${messageId}`);
     }
     const buffer = mediaBuffers[messageId] ?? null;
     if (buffer && buffer.byteLength > options.maxMediaBytes) {
-      throw new WhatsAppInvalidInputError(`Downloaded image exceeds configured media limit for message ${messageId}`);
+      throw new MediaSizeExceededError(`Downloaded image exceeds configured media limit for message ${messageId}`);
     }
     kind = text ? 'IMAGE_CAPTION' : 'IMAGE_ONLY';
     media = {
@@ -146,7 +151,8 @@ export function normalizeUpsert(
     const messageId = isRecord(message.key) && typeof message.key.id === 'string' ? message.key.id : 'unknown';
     const tracer = new PipelineTracer({
       messageId,
-      waSourceSentTimestampMs: timestampMs(message.messageTimestamp)
+      waSourceSentTimestampMs: timestampMs(message.messageTimestamp),
+      logger: options.logger
     });
     tracer.startCheckpoint('CP01_INGEST_NORMALIZE');
     try {
@@ -156,10 +162,20 @@ export function normalizeUpsert(
       });
       if (result) normalized.push({ ...result, tracer });
     } catch (error) {
-      console.error(`[TRACE:${tracer.traceId}] [CP01_INGEST_NORMALIZE] FAILED`, {
+      if (error instanceof MediaSizeExceededError) {
+        (options.logger ?? silentLogger).warn({
+          messageId,
+          errorCode: error.name,
+          checkpoint: 'CP01_INGEST_NORMALIZE'
+        }, 'Inbound media exceeded configured size limit');
+        continue;
+      }
+      (options.logger ?? silentLogger).error({
+        traceId: tracer.traceId,
+        checkpoint: 'CP01_INGEST_NORMALIZE',
         messageId,
-        error: error instanceof Error ? error.message : 'unknown error'
-      });
+        errorCode: error instanceof Error ? error.name : 'MESSAGE_NORMALIZATION_ERROR'
+      }, 'Inbound message normalization failed');
       throw error;
     }
   }

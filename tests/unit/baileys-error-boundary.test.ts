@@ -15,6 +15,18 @@ class TestAdapter extends BaileysWhatsAppAdapter {
   }
 }
 
+class ReconnectTestAdapter extends BaileysWhatsAppAdapter {
+  openedSockets = 0;
+
+  reconnect(): Promise<void> {
+    return this.scheduleReconnect();
+  }
+
+  protected override async openSocket(): Promise<void> {
+    this.openedSockets += 1;
+  }
+}
+
 function message(id: string, content: WAMessage['message']): WAMessage {
   return {
     key: { remoteJid: '120000000001@g.us', id, fromMe: false },
@@ -32,12 +44,38 @@ function socket(): WASocket {
 }
 
 describe('Baileys inbound error boundaries', () => {
+  it('halts after 100 reconnect attempts and reports the closed state', async () => {
+    const warn = vi.fn();
+    const fatal = vi.fn();
+    const adapter = new ReconnectTestAdapter(config, {
+      sleep: async () => undefined,
+      random: () => 0,
+      logger: { debug: vi.fn(), info: vi.fn(), error: vi.fn(), warn, fatal }
+    });
+    const stateChanges: Array<{ status: string; reason?: string }> = [];
+    adapter.onConnectionChange((status, reason) => stateChanges.push({ status, reason }));
+    await adapter.connect();
+
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      await adapter.reconnect();
+    }
+    await adapter.reconnect();
+
+    expect(adapter.openedSockets).toBe(101);
+    expect(warn).toHaveBeenCalledTimes(100);
+    expect(fatal).toHaveBeenCalledWith(
+      { attempt: 100, maxAttempts: 100 },
+      'WhatsApp reconnect limit reached; automatic reconnection halted'
+    );
+    expect(stateChanges.at(-1)).toEqual({ status: 'close', reason: 'reconnect_limit_reached' });
+  });
+
   it('catches media download failures and continues with subsequent messages', async () => {
     const error = vi.fn();
     const downloadMedia = vi.fn().mockRejectedValue(new Error('media unavailable'));
     const adapter = new TestAdapter(config, {
       downloadMedia,
-      logger: { error, warn: vi.fn(), fatal: vi.fn() }
+      logger: { debug: vi.fn(), info: vi.fn(), error, warn: vi.fn(), fatal: vi.fn() }
     });
     const handled: string[] = [];
     adapter.onMessage(async item => { handled.push(item.messageId); });
@@ -59,7 +97,7 @@ describe('Baileys inbound error boundaries', () => {
       .mockImplementation((content) => content);
     const adapter = new TestAdapter(config, {
       normalizeMessageContent,
-      logger: { error, warn: vi.fn(), fatal: vi.fn() }
+      logger: { debug: vi.fn(), info: vi.fn(), error, warn: vi.fn(), fatal: vi.fn() }
     });
     const handled: string[] = [];
     adapter.onMessage(async item => { handled.push(item.messageId); });
@@ -71,5 +109,22 @@ describe('Baileys inbound error boundaries', () => {
 
     expect(error).toHaveBeenCalledOnce();
     expect(handled).toEqual(['after-normalization-failure']);
+  });
+
+  it('classifies a resolved send without an outgoing ID as ambiguous', async () => {
+    const adapter = new BaileysWhatsAppAdapter(config);
+    const sendMessage = vi.fn().mockResolvedValue({ key: {} });
+    const sendSocket = { ...socket(), sendMessage } as unknown as WASocket;
+    Reflect.set(adapter, 'socket', sendSocket);
+    Reflect.set(adapter, 'status', 'open');
+
+    await expect(adapter.sendMessage(
+      '120000000002@g.us',
+      { type: 'TEXT', text: 'Synthetic announcement' }
+    )).rejects.toMatchObject({
+      name: 'WhatsAppAmbiguousOutcomeError',
+      failureKind: 'ambiguous'
+    });
+    expect(sendMessage).toHaveBeenCalledOnce();
   });
 });

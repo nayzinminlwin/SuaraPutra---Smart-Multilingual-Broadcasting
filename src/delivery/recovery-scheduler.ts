@@ -1,4 +1,5 @@
 import { DeliveryQueue } from './queue.js';
+import type { DeliveryEventLogger } from './event-logger.js';
 
 type TimerHandle = ReturnType<typeof setInterval>;
 
@@ -17,6 +18,7 @@ export class DeliveryRecoveryScheduler {
 
   constructor(
     private readonly queue: DeliveryQueue,
+    private readonly events: DeliveryEventLogger,
     options: RecoverySchedulerOptions = {}
   ) {
     this.intervalMs = options.intervalMs ?? 60_000;
@@ -33,7 +35,7 @@ export class DeliveryRecoveryScheduler {
       try {
         this.queue.recoverOrphanedJobs();
       } catch (error) {
-        this.queue.recordRecoveryFailure(error);
+        this.events.logRecoveryFailure(error);
       } finally {
         this.running = false;
       }
@@ -55,7 +57,7 @@ export class DeliveryRecoveryScheduler {
     try {
       return this.queue.recoverOrphanedJobs();
     } catch (error) {
-      this.queue.recordRecoveryFailure(error);
+      this.events.logRecoveryFailure(error);
       return 0;
     }
   }

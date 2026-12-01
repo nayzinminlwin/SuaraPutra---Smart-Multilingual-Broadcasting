@@ -17,6 +17,11 @@ type DeliveryAttemptRow = {
   completed_at: string | null;
 };
 
+const DELIVERY_ATTEMPT_COLUMNS = [
+  'id', 'delivery_job_id', 'attempt_number', 'status', 'failure_kind', 'error_code',
+  'error_message', 'outgoing_message_id', 'started_at', 'completed_at'
+].join(', ');
+
 function map(row: DeliveryAttemptRow): DeliveryAttempt {
   return {
     id: row.id,
@@ -40,13 +45,15 @@ export class DeliveryAttemptRepository {
       this.client.prepare(`
         INSERT INTO delivery_attempts
           (id, delivery_job_id, attempt_number, status)
-        VALUES (?, ?, ?, 'started')
-      `).run(input.id, input.deliveryJobId, input.attemptNumber);
+        SELECT ?, ?, COALESCE(MAX(attempt_number), 0) + 1, 'started'
+        FROM delivery_attempts
+        WHERE delivery_job_id = ?
+      `).run(input.id, input.deliveryJobId, input.deliveryJobId);
     } catch (error) {
       if (error instanceof Error && error.message.includes('UNIQUE constraint failed')) {
         throw new DuplicateRecordError(
           'delivery attempt',
-          `${input.deliveryJobId}:${input.attemptNumber}`
+          input.id
         );
       }
       throw error;
@@ -80,14 +87,15 @@ export class DeliveryAttemptRepository {
 
   findById(id: string): DeliveryAttempt | null {
     const row = this.client.prepare(
-      'SELECT * FROM delivery_attempts WHERE id = ?'
+      `SELECT ${DELIVERY_ATTEMPT_COLUMNS} FROM delivery_attempts WHERE id = ?`
     ).get(id) as DeliveryAttemptRow | undefined;
     return row ? map(row) : null;
   }
 
   listForJob(deliveryJobId: string): DeliveryAttempt[] {
     const rows = this.client.prepare(`
-      SELECT * FROM delivery_attempts
+      SELECT ${DELIVERY_ATTEMPT_COLUMNS}
+      FROM delivery_attempts
       WHERE delivery_job_id = ?
       ORDER BY attempt_number ASC
     `).all(deliveryJobId) as DeliveryAttemptRow[];
@@ -105,6 +113,31 @@ export class DeliveryAttemptRepository {
           error_message = ?, completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
       WHERE delivery_job_id = ? AND status = 'started'
     `).run(errorCode, errorMessage, deliveryJobId);
+    return result.changes;
+  }
+
+  resolveUncertainForJob(
+    deliveryJobId: string,
+    actualStatus: Extract<DeliveryAttemptStatus, 'sent' | 'failed'>,
+    outgoingMessageId?: string
+  ): number {
+    const result = actualStatus === 'sent'
+      ? this.client.prepare(`
+          UPDATE delivery_attempts
+          SET status = 'sent', failure_kind = NULL, error_code = NULL,
+              error_message = NULL, outgoing_message_id = COALESCE(?, outgoing_message_id),
+              completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+          WHERE delivery_job_id = ? AND status = 'uncertain'
+        `).run(outgoingMessageId ?? null, deliveryJobId)
+      : this.client.prepare(`
+          UPDATE delivery_attempts
+          SET status = 'failed', failure_kind = 'permanent',
+              error_code = 'MANUAL_VERIFIED_NON_DELIVERY',
+              error_message = 'Remote non-delivery verified by operator',
+              outgoing_message_id = NULL,
+              completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+          WHERE delivery_job_id = ? AND status = 'uncertain'
+        `).run(deliveryJobId);
     return result.changes;
   }
 

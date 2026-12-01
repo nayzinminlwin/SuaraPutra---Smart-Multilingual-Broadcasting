@@ -37,9 +37,57 @@ against WhatsApp delivery evidence before any manual reconciliation; they are
 never automatically resent. On startup and every recovery interval, expired
 `sending` leases become `uncertain`.
 
-The health snapshot exposes safe connection and queue-state counts. The
-retention task removes media older than `DATA_RETENTION_DAYS` and prunes
-unreferenced source noise.
+### 3.1 Resolving uncertain deliveries
+
+Use the local operator CLI on the service host. It does not connect to WhatsApp,
+does not run migrations, and requires the configured SQLite database to already
+exist. The `list` command opens the database read-only:
+
+```text
+npm run --silent ops:uncertain -- list
+npm run --silent ops:uncertain -- list --limit 25
+```
+
+The bounded JSON result contains job and announcement IDs, language, target
+group JID, attempt counts, safe error code, and timestamps. It omits message
+content, media paths, and raw error text. Treat the target JID as operational
+data and do not paste it into public reports.
+
+Before resolving a job, inspect WhatsApp delivery evidence for the exact target
+group and time window. If the result cannot be established, leave the job
+`uncertain`; never resolve an unknown outcome to permit a resend. After
+verification, run one of these commands, replacing the placeholders with the
+job ID and a short, safe evidence identifier (for example, an internal case ID
+or the observed outgoing message ID):
+
+```text
+npm run --silent ops:uncertain -- resolve <job-id> --status sent --confirm <job-id> --evidence-ref <evidence-id> [--outgoing-message-id <message-id>]
+npm run --silent ops:uncertain -- resolve <job-id> --status failed_permanent --confirm <job-id> --evidence-ref <evidence-id>
+```
+
+`--confirm` must exactly repeat the job ID. `sent` records an outgoing message
+ID when supplied. `failed_permanent` means verified non-delivery and does not
+requeue the job; any later requeue is a separate, explicit operation. Both
+resolutions update the corresponding uncertain attempt when present, reconcile
+the announcement, and append an event containing the local OS username,
+resolution, and evidence reference. Use an individually assigned OS account
+with least-privilege database access; the audit event follows the configured
+event-log retention period. Never edit delivery state with direct SQL.
+
+The health snapshot exposes safe connection and queue-state counts. Retention
+does not run during startup; it runs on the scheduled daily cycle. It removes
+old event logs and old `completed` / `ignored` announcements, cascading their
+translations and delivery history. Active, held, and `partial_failure`
+announcements are retained. Old media is removed only after no retained source,
+announcement, or delivery job refers to it.
+
+Before applying pending SQL migrations, the migrator creates a consistent SQLite
+snapshot beside the database as
+`<database filename>.backup-<timestamp>.sqlite` and logs its path. Keep these
+backups out of Git and monitor their disk usage. To restore, stop the service,
+preserve the current database for investigation, verify the selected backup,
+then restore it using the approved deployment procedure. Database backups do
+not include WhatsApp authentication state.
 
 ## 4. Google Cloud checks
 

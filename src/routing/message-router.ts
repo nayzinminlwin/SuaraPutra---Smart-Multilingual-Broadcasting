@@ -1,13 +1,9 @@
 import type { LanguageCode } from '../config/groups.js';
+import { LANGUAGE_ORDER } from '../config/languages.js';
 import type { DeliveryJobInput, MessageKind } from '../shared/types.js';
 import { newId } from '../shared/crypto.js';
 
-export const LANGUAGE_ORDER: readonly { code: LanguageCode; order: 1 | 2 | 3 | 4 }[] = [
-  { code: 'ms', order: 1 },
-  { code: 'en', order: 2 },
-  { code: 'zh-CN', order: 3 },
-  { code: 'ta', order: 4 }
-];
+export { LANGUAGE_ORDER } from '../config/languages.js';
 
 export type RoutedTranslation = Readonly<{
   languageCode: LanguageCode;
